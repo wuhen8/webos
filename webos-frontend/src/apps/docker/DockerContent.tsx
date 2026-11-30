@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react"
 import { useTranslation } from 'react-i18next'
 import { useToast } from "@/hooks/use-toast"
+import { Button } from "@/components/ui/button"
 import { useDataStore } from "@/stores/dataStore"
 import { useWindowStore } from "@/stores/windowStore"
 import { useUIStore } from "@/stores/uiStore"
@@ -221,12 +222,47 @@ function DockerContent() {
     })
   }
 
+  const [checking, setChecking] = useState(false)
+  const handleRetry = async () => {
+    setChecking(true)
+    try {
+      const res = await dockerService.check()
+      if (res.available) {
+        useDataStore.setState({ dockerAvailable: true })
+      } else {
+        toast({
+          title: t('apps.docker.content.unavailable.title'),
+          description: t('apps.docker.content.unavailable.description'),
+          variant: 'destructive',
+        })
+      }
+    } catch (err: any) {
+      toast({
+        title: t('apps.docker.content.feedback.failed'),
+        description: err?.message,
+        variant: 'destructive',
+      })
+    } finally {
+      setChecking(false)
+    }
+  }
+
   if (available === false) {
     return (
       <div className="h-full flex flex-col items-center justify-center bg-gradient-to-b from-slate-50/80 to-white/60 text-slate-500 gap-3">
         <AlertCircle className="w-12 h-12 text-slate-300" />
         <div className="text-[0.875rem] font-medium">{t('apps.docker.content.unavailable.title')}</div>
         <div className="text-[0.75rem] text-slate-400">{t('apps.docker.content.unavailable.description')}</div>
+        <Button
+          variant="outline"
+          size="sm"
+          className="mt-2 text-xs gap-1.5 h-8 px-3"
+          onClick={handleRetry}
+          disabled={checking}
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${checking ? 'animate-spin' : ''}`} />
+          {t('apps.docker.content.unavailable.retry')}
+        </Button>
       </div>
     )
   }

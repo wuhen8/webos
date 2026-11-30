@@ -14,6 +14,7 @@ import (
 
 func init() {
 	RegisterHandlers(map[string]Handler{
+		"docker.check":               handleDockerCheck,
 		"docker.compose_ps":          handleDockerComposePs,
 		"docker.container_logs":      handleDockerContainerLogs,
 		"docker.compose_logs":        handleDockerComposeLogs,
@@ -336,5 +337,14 @@ func handleDockerVolumeRemove(c *WSConn, raw json.RawMessage) {
 		} else {
 			c.Reply("docker.volume_remove", p.ReqID, map[string]string{"status": "ok"})
 		}
+	}()
+}
+
+func handleDockerCheck(c *WSConn, raw json.RawMessage) {
+	var p baseReq
+	json.Unmarshal(raw, &p)
+	go func() {
+		available := dockerSvc.CheckAvailableNow()
+		c.ReplyResult("docker.check", p.ReqID, map[string]bool{"available": available}, nil)
 	}()
 }

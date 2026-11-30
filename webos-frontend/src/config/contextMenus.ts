@@ -7,6 +7,63 @@ export const desktopContextMenu: ContextMenuConfig = {
   id: 'desktop',
   items: [
     {
+      id: 'desktop-new-folder',
+      label: 'i18n:context.desktop.newFolder',
+      icon: 'FolderPlus',
+      action: 'desktop.newFolder',
+    },
+    {
+      id: 'desktop-new-file',
+      label: 'i18n:context.desktop.newFile',
+      icon: 'FilePlus',
+      action: 'desktop.newFile',
+    },
+    {
+      id: 'desktop-refresh',
+      label: 'i18n:context.desktop.refresh',
+      icon: 'RefreshCw',
+      action: 'desktop.refresh',
+      shortcut: 'F5',
+    },
+    {
+      id: 'desktop-paste-divider',
+      type: 'divider',
+      visible: 'hasClipboard',
+    },
+    {
+      id: 'desktop-paste',
+      label: 'i18n:context.desktop.paste',
+      icon: 'ClipboardCopy',
+      action: 'desktop.paste',
+      visible: 'hasClipboard',
+    },
+    {
+      id: 'desktop-divider-clean',
+      type: 'divider',
+    },
+    {
+      id: 'desktop-clean-up',
+      label: 'i18n:context.desktop.cleanUp',
+      icon: 'Sparkles',
+      action: 'desktop.cleanUp',
+    },
+    {
+      id: 'desktop-sort-by',
+      label: 'i18n:context.desktop.sortBy',
+      icon: 'ArrowUpDown',
+      action: 'desktop.sortBy',
+      children: [
+        { id: 'desktop.sort.name', label: 'i18n:context.desktop.sortByName', icon: 'FileText', action: 'desktop.sort.name' },
+        { id: 'desktop.sort.kind', label: 'i18n:context.desktop.sortByKind', icon: 'Folder', action: 'desktop.sort.kind' },
+        { id: 'desktop.sort.date', label: 'i18n:context.desktop.sortByDate', icon: 'Calendar', action: 'desktop.sort.date' },
+        { id: 'desktop.sort.size', label: 'i18n:context.desktop.sortBySize', icon: 'HardDrive', action: 'desktop.sort.size' },
+      ],
+    },
+    {
+      id: 'desktop-divider-open',
+      type: 'divider',
+    },
+    {
       id: 'desktop-open-fm',
       label: 'i18n:context.desktop.openFileManager',
       icon: 'Folder',
@@ -17,6 +74,22 @@ export const desktopContextMenu: ContextMenuConfig = {
       label: 'i18n:context.desktop.openEditor',
       icon: 'FileCode',
       action: 'desktop.openEditor',
+    },
+    {
+      id: 'desktop-divider-upload',
+      type: 'divider',
+    },
+    {
+      id: 'desktop-upload-file',
+      label: 'i18n:context.desktop.uploadFile',
+      icon: 'Upload',
+      action: 'desktop.uploadFile',
+    },
+    {
+      id: 'desktop-upload-folder',
+      label: 'i18n:context.desktop.uploadFolder',
+      icon: 'FolderUp',
+      action: 'desktop.uploadFolder',
     },
     {
       id: 'desktop-divider-widgets',

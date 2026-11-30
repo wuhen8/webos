@@ -120,7 +120,13 @@ function SubMenuItem({
       onMouseEnter={handleEnter}
       onMouseLeave={handleLeave}
     >
-      <div className={menuItemClass}>
+      <div
+        className={menuItemClass}
+        onClick={(e) => {
+          e.stopPropagation()
+          setOpen((v) => !v)
+        }}
+      >
         {Icon && <Icon className={menuIconClass} />}
         <span className="flex-1">{resolveLabel(item.label, context)}</span>
         <ChevronRight className="h-3.5 w-3.5 opacity-50 ml-auto" />
@@ -193,7 +199,12 @@ function MenuItems({
               className={isDanger ? menuItemDangerClass : menuItemClass}
             >
               {Icon && <Icon className={menuIconClass} />}
-              {resolveLabel(item.label, context)}
+              <span className="flex-1 text-left">{resolveLabel(item.label, context)}</span>
+              {item.shortcut && (
+                <span className="ml-auto text-[0.75rem] opacity-50 tracking-wider pl-4 font-mono">
+                  {item.shortcut}
+                </span>
+              )}
             </button>
             {showDividerAfter && <div className={menuDividerClass} />}
           </div>

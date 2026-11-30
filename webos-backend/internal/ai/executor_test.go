@@ -140,6 +140,56 @@ func TestAIExecutorStopConversationOnlyCancelsTarget(t *testing.T) {
 	})
 }
 
+func TestAIExecutorRoutesPanicErrorOnlyToRequestingClient(t *testing.T) {
+	setupAIChatTestDB(t)
+	mustCreateConversation(t, "conv-panic", "Panic")
+
+	svc := NewService(nil)
+	executor := NewAIExecutor(svc)
+	origin := newRecordingChatSink()
+	other := newRecordingChatSink()
+	executor.RegisterSink("client-origin", origin)
+	executor.RegisterSink("client-other", other)
+	executor.handleChatFn = func(context.Context, string, string, string, string, string, ChatSink) {
+		panic("request failed")
+	}
+
+	executor.Start()
+	executor.Enqueue("conv-panic", "message", "client-origin", "provider-1", "model-1")
+
+	if got := waitString(t, origin.errors); got != "AI 执行异常: request failed" {
+		t.Fatalf("origin error = %q", got)
+	}
+	select {
+	case got := <-other.errors:
+		t.Fatalf("other client received unexpected error %q", got)
+	case <-time.After(150 * time.Millisecond):
+	}
+	waitUntil(t, func() bool {
+		return !executor.IsConversationRunning("conv-panic") && database.PendingAIQueueCount() == 0
+	})
+}
+
+type recordingChatSink struct {
+	errors chan string
+}
+
+func newRecordingChatSink() *recordingChatSink {
+	return &recordingChatSink{errors: make(chan string, 1)}
+}
+
+func (*recordingChatSink) OnDelta(string, string)                    {}
+func (*recordingChatSink) OnThinking(string, string)                 {}
+func (*recordingChatSink) OnToolCallPending(string, ToolCallPending) {}
+func (*recordingChatSink) OnToolCall(string, ToolCall)               {}
+func (*recordingChatSink) OnToolResult(string, ToolResult)           {}
+func (*recordingChatSink) OnShellOutput(string, string, ShellOutput) {}
+func (*recordingChatSink) OnUIAction(string, UIAction)               {}
+func (*recordingChatSink) OnMediaAttachment(string, MediaAttachment) {}
+func (*recordingChatSink) OnDone(string, string, TokenUsage)         {}
+func (s *recordingChatSink) OnError(_ string, err error)             { s.errors <- err.Error() }
+func (*recordingChatSink) OnSystemEvent(string, interface{})         {}
+
 func mustCreateConversation(t *testing.T, convID, title string) {
 	t.Helper()
 	if err := database.CreateConversation(convID, title, "provider-1", "model-1"); err != nil {

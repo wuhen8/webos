@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef } from "react"
+import { useState, useCallback, useRef, useEffect } from "react"
 import { useTranslation } from 'react-i18next'
 import { Upload, Folder, FileText, FolderOpen, Check, Square } from "lucide-react"
 import { Input } from "@/components/ui/input"
@@ -8,6 +8,7 @@ import { ColumnHeader } from "./ColumnHeader"
 import { useMarqueeSelect } from "./useMarqueeSelect"
 import type { SortField, SortDirection } from "./types"
 import type { ViewMode } from "./Toolbar"
+import { useVirtualizer } from "@tanstack/react-virtual"
 
 const getFileIcon = (file: FileInfo, size: "sm" | "lg" = "sm") => {
   const config = getFileIconConfig(file)
@@ -52,6 +53,7 @@ interface FileListProps {
   handleFileClick: (file: FileInfo, e: React.MouseEvent) => void
   handleFileDoubleClick: (file: FileInfo) => void
   handleUpload: (file: File) => void
+  handleUploadBatch?: (items: Array<{ file: File; relativePath?: string }>, emptyDirs?: string[], targetBasePath?: string) => Promise<void>
   handleContextMenu: (e: React.MouseEvent, file?: FileInfo) => void
   viewMode: ViewMode
   // drag-drop move
@@ -66,22 +68,76 @@ interface FileListProps {
   onSortClick: (field: SortField) => void
   // Mobile multi-select
   multiSelectMode?: boolean
+  // Infinite scroll
+  hasMore?: boolean
+  loadingMore?: boolean
+  onLoadMore?: () => void
 }
 
 export function FileList({
   files, sortedFiles, loading, selectedFiles, isDraggingFile, dropZoneRef,
   inlineCreate, inlineName, setInlineName, inlineCreateInputRef, commitInlineCreate, setInlineCreate,
   inlineRenamePath, inlineRenameValue, setInlineRenameValue, inlineRenameInputRef, commitInlineRename, setInlineRenamePath,
-  setSelectedFiles, setIsDraggingFile, handleFileClick, handleFileDoubleClick, handleUpload, handleContextMenu,
+  setSelectedFiles, setIsDraggingFile, handleFileClick, handleFileDoubleClick, handleUpload, handleUploadBatch, handleContextMenu,
   viewMode, activeNodeId, currentPath, onMoveFiles, navigateTo, onScrollChange,
   sortField, sortDirection, onSortClick,
   multiSelectMode,
+  hasMore, loadingMore, onLoadMore,
 }: FileListProps) {
   const { t } = useTranslation()
   const [dropTargetPath, setDropTargetPath] = useState<string | null>(null)
   const [isDraggingInternal, setIsDraggingInternal] = useState(false)
+  const [containerWidth, setContainerWidth] = useState(0)
   const dragHoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const scrollThrottleRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    const el = dropZoneRef.current
+    if (!el) return
+    setContainerWidth(el.clientWidth)
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        setContainerWidth(entry.contentRect.width)
+      }
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [dropZoneRef])
+
+  // Grid layout calculations
+  const availableWidth = Math.max(containerWidth - 24, 100)
+  const columnsCount = Math.max(1, Math.floor((availableWidth + 8) / 104))
+  const gridRowCount = Math.ceil((sortedFiles?.length ?? 0) / columnsCount)
+
+  const listVirtualizer = useVirtualizer({
+    count: sortedFiles?.length ?? 0,
+    getScrollElement: () => dropZoneRef.current,
+    estimateSize: () => 40,
+    overscan: 10,
+  })
+
+  const gridVirtualizer = useVirtualizer({
+    count: gridRowCount,
+    getScrollElement: () => dropZoneRef.current,
+    estimateSize: () => 108,
+    overscan: 5,
+  })
+
+  // Infinite scroll trigger when nearing end of virtual rows
+  const totalRows = viewMode === 'grid' ? gridRowCount : (sortedFiles?.length ?? 0)
+  const virtualRows = viewMode === 'grid' ? gridVirtualizer.getVirtualItems() : listVirtualizer.getVirtualItems()
+  const lastVirtualRow = virtualRows[virtualRows.length - 1]
+
+  // 保持永远超前“新批次的一半（200 项）”作为安全缓冲带：
+  // 无论当前累计加载了多少条，只要距离末尾还剩 200 项（网格模式约 22 行），说明新批次已消耗过半，立即静默拉取下一批 400 项
+  const bufferRows = viewMode === 'grid' ? 22 : 200
+
+  useEffect(() => {
+    if (!lastVirtualRow || !hasMore || loadingMore || !onLoadMore) return
+    if (lastVirtualRow.index >= totalRows - bufferRows) {
+      onLoadMore()
+    }
+  }, [lastVirtualRow?.index, hasMore, loadingMore, onLoadMore, totalRows, bufferRows])
 
   // Marquee (rubber-band) selection
   const { marqueeRect, handleMouseDown: handleMarqueeMouseDown, handleContainerClick } = useMarqueeSelect({
@@ -100,13 +156,20 @@ export function FileList({
   }, [selectedFiles, setSelectedFiles])
 
   const handleScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget
+    // 实时滚动像素检测：只要距离当前已有列表末端还剩 4000px，立即静默拉取
+    const distanceToBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+    if (distanceToBottom < 4000 && hasMore && !loadingMore && onLoadMore) {
+      onLoadMore()
+    }
+
     if (!onScrollChange) return
     if (scrollThrottleRef.current) return
     scrollThrottleRef.current = setTimeout(() => {
       scrollThrottleRef.current = null
-      onScrollChange((e.target as HTMLElement).scrollTop)
+      onScrollChange(el.scrollTop)
     }, 150)
-  }, [onScrollChange])
+  }, [onScrollChange, hasMore, loadingMore, onLoadMore])
 
   const clearDragHoverTimer = useCallback(() => {
     if (dragHoverTimerRef.current) { clearTimeout(dragHoverTimerRef.current); dragHoverTimerRef.current = null }
@@ -242,90 +305,148 @@ export function FileList({
           </div>
         )
       ) : (
-        <div className={viewMode === 'grid'
-          ? "grid grid-cols-[repeat(auto-fill,minmax(6rem,1fr))] gap-2 select-none"
-          : "grid grid-cols-1 gap-1 select-none min-w-[36rem]"
-        }>
+        <div className="select-none">
           {inlineCreate && (
             <div className={viewMode === 'grid'
-              ? "flex flex-col items-center gap-1 p-2 rounded-xl bg-white/10 border border-white/20"
-              : "flex items-center justify-between px-3 py-2 rounded-md bg-white/10 border border-white/20"
+              ? "flex flex-col items-center gap-1 p-2 mb-2 rounded-xl bg-white/10 border border-white/20 w-24"
+              : "flex items-center justify-between px-3 py-2 mb-1 rounded-md bg-white/10 border border-white/20"
             }>
               <InlineCreateRow inlineCreate={inlineCreate} inlineName={inlineName} setInlineName={setInlineName} inputRef={inlineCreateInputRef} onCommit={commitInlineCreate} onCancel={() => { setInlineCreate(null); setInlineName("") }} viewMode={viewMode} />
             </div>
           )}
-          {sortedFiles?.map((file) => {
-            const isSelected = selectedFiles.has(file.path)
-            const isDropTarget = file.isDir && dropTargetPath === file.path
-            return viewMode === 'grid' ? (
-              <div key={file.path}
-                data-file-path={file.path}
-                onClick={(e) => multiSelectMode ? toggleSelect(file.path) : handleFileClick(file, e)}
-                onDoubleClick={() => (!multiSelectMode || file.isDir) && handleFileDoubleClick(file)}
-                onContextMenu={(e) => { if (!multiSelectMode) { e.stopPropagation(); handleContextMenu(e, file) } }}
-                draggable={!multiSelectMode && inlineRenamePath !== file.path}
-                onDragStart={(e) => buildDragStart(file, e)}
-                onDragOver={(e) => { if (file.isDir && e.dataTransfer.types.includes(DRAG_MIME)) { e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = 'move'; setDropTargetPath(file.path) } }}
-                onDragEnter={(e) => { if (file.isDir && e.dataTransfer.types.includes(DRAG_MIME)) { e.preventDefault(); setDropTargetPath(file.path); startDragHoverTimer(file.path) } }}
-                onDragLeave={(e) => { if (file.isDir) { const rect = (e.currentTarget as HTMLElement).getBoundingClientRect(); if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) { setDropTargetPath(prev => prev === file.path ? null : prev); clearDragHoverTimer() } } }}
-                onDrop={(e) => { if (file.isDir) handleFolderDrop(file, e) }}
-                className={`flex flex-col items-center gap-1 p-3 cursor-pointer transition-colors rounded-xl relative ${isDropTarget ? 'bg-blue-500/30 ring-2 ring-blue-400/60' : isSelected ? 'bg-blue-500/25' : 'hover:bg-black/5'}`}>
-                {multiSelectMode && (
-                  <div className="absolute top-1.5 left-1.5">
-                    {isSelected
-                      ? <div className="w-5 h-5 rounded bg-blue-500 flex items-center justify-center"><Check className="h-3.5 w-3.5 text-white" /></div>
-                      : <div className="w-5 h-5 rounded border-2 border-slate-400/60 bg-white/40" />}
+
+          {viewMode === 'grid' ? (
+            <div
+              style={{
+                height: `${gridVirtualizer.getTotalSize()}px`,
+                width: '100%',
+                position: 'relative',
+              }}
+            >
+              {gridVirtualizer.getVirtualItems().map((virtualRow) => {
+                const startIdx = virtualRow.index * columnsCount
+                const rowFiles = sortedFiles.slice(startIdx, startIdx + columnsCount)
+                return (
+                  <div
+                    key={virtualRow.index}
+                    data-index={virtualRow.index}
+                    ref={gridVirtualizer.measureElement}
+                    style={{
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      width: '100%',
+                      transform: `translateY(${virtualRow.start}px)`,
+                    }}
+                    className="grid grid-cols-[repeat(auto-fill,minmax(6rem,1fr))] gap-2 select-none"
+                  >
+                    {rowFiles.map((file) => {
+                      const isSelected = selectedFiles.has(file.path)
+                      const isDropTarget = file.isDir && dropTargetPath === file.path
+                      return (
+                        <div key={file.path}
+                          data-file-path={file.path}
+                          onClick={(e) => multiSelectMode ? toggleSelect(file.path) : handleFileClick(file, e)}
+                          onDoubleClick={() => (!multiSelectMode || file.isDir) && handleFileDoubleClick(file)}
+                          onContextMenu={(e) => { if (!multiSelectMode) { e.stopPropagation(); handleContextMenu(e, file) } }}
+                          draggable={!multiSelectMode && inlineRenamePath !== file.path}
+                          onDragStart={(e) => buildDragStart(file, e)}
+                          onDragOver={(e) => { if (file.isDir && e.dataTransfer.types.includes(DRAG_MIME)) { e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = 'move'; setDropTargetPath(file.path) } }}
+                          onDragEnter={(e) => { if (file.isDir && e.dataTransfer.types.includes(DRAG_MIME)) { e.preventDefault(); setDropTargetPath(file.path); startDragHoverTimer(file.path) } }}
+                          onDragLeave={(e) => { if (file.isDir) { const rect = (e.currentTarget as HTMLElement).getBoundingClientRect(); if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) { setDropTargetPath(prev => prev === file.path ? null : prev); clearDragHoverTimer() } } }}
+                          onDrop={(e) => { if (file.isDir) handleFolderDrop(file, e) }}
+                          className={`flex flex-col items-center gap-1 p-3 cursor-pointer transition-colors rounded-xl relative ${isDropTarget ? 'bg-blue-500/30 ring-2 ring-blue-400/60' : isSelected ? 'bg-blue-500/25' : 'hover:bg-black/5'}`}>
+                          {multiSelectMode && (
+                            <div className="absolute top-1.5 left-1.5">
+                              {isSelected
+                                ? <div className="w-5 h-5 rounded bg-blue-500 flex items-center justify-center"><Check className="h-3.5 w-3.5 text-white" /></div>
+                                : <div className="w-5 h-5 rounded border-2 border-slate-400/60 bg-white/40" />}
+                            </div>
+                          )}
+                          {getFileIcon(file, "lg")}
+                          {inlineRenamePath === file.path ? (
+                            <Input ref={inlineRenameInputRef} onClick={(e) => e.stopPropagation()} onMouseDown={(e) => e.stopPropagation()} value={inlineRenameValue} onChange={(e) => setInlineRenameValue(e.target.value)} onBlur={commitInlineRename} onKeyDown={(e) => { if (e.key === "Enter") commitInlineRename(); if (e.key === "Escape") { setInlineRenamePath(null) } }} className="h-7 w-full text-xs text-center bg-white/20 backdrop-blur-sm border-white/30 rounded-md" />
+                          ) : (
+                            <span className={`text-xs text-center w-full truncate ${isSelected ? 'text-slate-900' : 'text-slate-800'}`}>{file.name}</span>
+                          )}
+                        </div>
+                      )
+                    })}
                   </div>
-                )}
-                {getFileIcon(file, "lg")}
-                {inlineRenamePath === file.path ? (
-                  <Input ref={inlineRenameInputRef} onClick={(e) => e.stopPropagation()} onMouseDown={(e) => e.stopPropagation()} value={inlineRenameValue} onChange={(e) => setInlineRenameValue(e.target.value)} onBlur={commitInlineRename} onKeyDown={(e) => { if (e.key === "Enter") commitInlineRename(); if (e.key === "Escape") { setInlineRenamePath(null) } }} className="h-7 w-full text-xs text-center bg-white/20 backdrop-blur-sm border-white/30 rounded-md" />
-                ) : (
-                  <span className={`text-xs text-center w-full truncate ${isSelected ? 'text-slate-900' : 'text-slate-800'}`}>{file.name}</span>
-                )}
-              </div>
-            ) : (
-              <div key={file.path}
-                data-file-path={file.path}
-                onClick={(e) => multiSelectMode ? toggleSelect(file.path) : handleFileClick(file, e)}
-                onDoubleClick={() => (!multiSelectMode || file.isDir) && handleFileDoubleClick(file)}
-                onContextMenu={(e) => { if (!multiSelectMode) { e.stopPropagation(); handleContextMenu(e, file) } }}
-                draggable={!multiSelectMode && inlineRenamePath !== file.path}
-                onDragStart={(e) => buildDragStart(file, e)}
-                onDragOver={(e) => { if (file.isDir && e.dataTransfer.types.includes(DRAG_MIME)) { e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = 'move'; setDropTargetPath(file.path) } }}
-                onDragEnter={(e) => { if (file.isDir && e.dataTransfer.types.includes(DRAG_MIME)) { e.preventDefault(); setDropTargetPath(file.path); startDragHoverTimer(file.path) } }}
-                onDragLeave={(e) => { if (file.isDir) { const rect = (e.currentTarget as HTMLElement).getBoundingClientRect(); if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) { setDropTargetPath(prev => prev === file.path ? null : prev); clearDragHoverTimer() } } }}
-                onDrop={(e) => { if (file.isDir) handleFolderDrop(file, e) }}
-                className={`flex items-center justify-between px-3 py-2 cursor-pointer transition-colors rounded-lg ${isDropTarget ? 'bg-blue-500/30 ring-2 ring-blue-400/60' : isSelected ? 'bg-blue-500/25' : 'hover:bg-black/5'}`}>
-                <div className="flex items-center gap-3 min-w-0 flex-1">
-                  {multiSelectMode && (
-                    <div className="flex-shrink-0">
-                      {isSelected
-                        ? <div className="w-5 h-5 rounded bg-blue-500 flex items-center justify-center"><Check className="h-3.5 w-3.5 text-white" /></div>
-                        : <div className="w-5 h-5 rounded border-2 border-slate-400/60 bg-white/40" />}
+                )
+              })}
+            </div>
+          ) : (
+            <div
+              style={{
+                height: `${listVirtualizer.getTotalSize()}px`,
+                width: '100%',
+                position: 'relative',
+              }}
+              className="min-w-[36rem]"
+            >
+              {listVirtualizer.getVirtualItems().map((virtualRow) => {
+                const file = sortedFiles[virtualRow.index]
+                if (!file) return null
+                const isSelected = selectedFiles.has(file.path)
+                const isDropTarget = file.isDir && dropTargetPath === file.path
+                return (
+                  <div
+                    key={file.path}
+                    data-index={virtualRow.index}
+                    ref={listVirtualizer.measureElement}
+                    style={{
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      width: '100%',
+                      transform: `translateY(${virtualRow.start}px)`,
+                    }}
+                  >
+                    <div
+                      data-file-path={file.path}
+                      onClick={(e) => multiSelectMode ? toggleSelect(file.path) : handleFileClick(file, e)}
+                      onDoubleClick={() => (!multiSelectMode || file.isDir) && handleFileDoubleClick(file)}
+                      onContextMenu={(e) => { if (!multiSelectMode) { e.stopPropagation(); handleContextMenu(e, file) } }}
+                      draggable={!multiSelectMode && inlineRenamePath !== file.path}
+                      onDragStart={(e) => buildDragStart(file, e)}
+                      onDragOver={(e) => { if (file.isDir && e.dataTransfer.types.includes(DRAG_MIME)) { e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = 'move'; setDropTargetPath(file.path) } }}
+                      onDragEnter={(e) => { if (file.isDir && e.dataTransfer.types.includes(DRAG_MIME)) { e.preventDefault(); setDropTargetPath(file.path); startDragHoverTimer(file.path) } }}
+                      onDragLeave={(e) => { if (file.isDir) { const rect = (e.currentTarget as HTMLElement).getBoundingClientRect(); if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) { setDropTargetPath(prev => prev === file.path ? null : prev); clearDragHoverTimer() } } }}
+                      onDrop={(e) => { if (file.isDir) handleFolderDrop(file, e) }}
+                      className={`flex items-center justify-between px-3 py-2 cursor-pointer transition-colors rounded-lg ${isDropTarget ? 'bg-blue-500/30 ring-2 ring-blue-400/60' : isSelected ? 'bg-blue-500/25' : 'hover:bg-black/5'}`}>
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                        {multiSelectMode && (
+                          <div className="flex-shrink-0">
+                            {isSelected
+                              ? <div className="w-5 h-5 rounded bg-blue-500 flex items-center justify-center"><Check className="h-3.5 w-3.5 text-white" /></div>
+                              : <div className="w-5 h-5 rounded border-2 border-slate-400/60 bg-white/40" />}
+                          </div>
+                        )}
+                        {getFileIcon(file)}
+                        {inlineRenamePath === file.path ? (
+                          <Input ref={inlineRenameInputRef} onClick={(e) => e.stopPropagation()} onMouseDown={(e) => e.stopPropagation()} value={inlineRenameValue} onChange={(e) => setInlineRenameValue(e.target.value)} onBlur={commitInlineRename} onKeyDown={(e) => { if (e.key === "Enter") commitInlineRename(); if (e.key === "Escape") { setInlineRenamePath(null) } }} className="h-8 w-60 bg-white/20 backdrop-blur-sm border-white/30 rounded-md" />
+                        ) : (
+                          <span className={`font-medium truncate ${isSelected ? 'text-slate-900' : 'text-slate-800'}`}>{file.name}</span>
+                        )}
+                      </div>
+                      <div className={`flex items-center gap-6 text-sm flex-shrink-0 whitespace-nowrap ${isSelected ? 'text-slate-800' : 'text-slate-700'}`}>
+                        <span className="w-24 text-right truncate">{file.isSymlink
+                          ? t('apps.fileManager.list.symlink')
+                          : file.isDir
+                            ? t('apps.fileManager.list.folder')
+                            : (file.extension
+                                ? t('apps.fileManager.list.extensionFile', { extension: file.extension.toUpperCase().replace('.', '') })
+                                : t('apps.fileManager.list.file'))}</span>
+                        <span className="w-16 text-right">{file.isDir ? '-' : formatFileSize(file.size)}</span>
+                        <span className="w-40 text-right">{formatModifiedTime(file.modifiedTime)}</span>
+                      </div>
                     </div>
-                  )}
-                  {getFileIcon(file)}
-                  {inlineRenamePath === file.path ? (
-                    <Input ref={inlineRenameInputRef} onClick={(e) => e.stopPropagation()} onMouseDown={(e) => e.stopPropagation()} value={inlineRenameValue} onChange={(e) => setInlineRenameValue(e.target.value)} onBlur={commitInlineRename} onKeyDown={(e) => { if (e.key === "Enter") commitInlineRename(); if (e.key === "Escape") { setInlineRenamePath(null) } }} className="h-8 w-60 bg-white/20 backdrop-blur-sm border-white/30 rounded-md" />
-                  ) : (
-                    <span className={`font-medium truncate ${isSelected ? 'text-slate-900' : 'text-slate-800'}`}>{file.name}</span>
-                  )}
-                </div>
-                <div className={`flex items-center gap-6 text-sm flex-shrink-0 whitespace-nowrap ${isSelected ? 'text-slate-800' : 'text-slate-700'}`}>
-                  <span className="w-24 text-right truncate">{file.isSymlink
-                    ? t('apps.fileManager.list.symlink')
-                    : file.isDir
-                      ? t('apps.fileManager.list.folder')
-                      : (file.extension
-                          ? t('apps.fileManager.list.extensionFile', { extension: file.extension.toUpperCase().replace('.', '') })
-                          : t('apps.fileManager.list.file'))}</span>
-                  <span className="w-16 text-right">{file.isDir ? '-' : formatFileSize(file.size)}</span>
-                  <span className="w-40 text-right">{formatModifiedTime(file.modifiedTime)}</span>
-                </div>
-              </div>
-            )
-          })}
+                  </div>
+                )
+              })}
+            </div>
+          )}
         </div>
       )}
       {marqueeRect && (

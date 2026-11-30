@@ -52,7 +52,8 @@ export const manifest: AppConfig = {
       items: [
         { id: 'fm-blank-new-file', label: 'i18n:apps.fileManager.blank.newFile', icon: 'FilePlus', action: 'fm.newFile' },
         { id: 'fm-blank-new-folder', label: 'i18n:apps.fileManager.blank.newFolder', icon: 'FolderPlus', action: 'fm.newFolder', dividerAfter: true },
-        { id: 'fm-blank-upload', label: 'i18n:apps.fileManager.blank.upload', icon: 'Upload', action: 'fm.upload' },
+        { id: 'fm-blank-upload-file', label: 'i18n:apps.fileManager.blank.uploadFile', icon: 'Upload', action: 'fm.uploadFile' },
+        { id: 'fm-blank-upload-folder', label: 'i18n:apps.fileManager.blank.uploadFolder', icon: 'FolderUp', action: 'fm.uploadFolder' },
         { id: 'fm-blank-offline-download', label: 'i18n:apps.fileManager.blank.offlineDownload', icon: 'Download', action: 'fm.offlineDownload' },
         { id: 'fm-blank-refresh', label: 'i18n:apps.fileManager.blank.refresh', icon: 'RefreshCw', action: 'fm.refresh' },
         { id: 'fm-blank-paste-divider', type: 'divider', visible: 'hasClipboard' },

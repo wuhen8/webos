@@ -64,6 +64,7 @@ const docker = {
             unavailable: {
               title: 'Docker Unavailable',
               description: 'Please make sure Docker is installed and running',
+              retry: 'Check Again',
             },
           },
           common: {

@@ -103,6 +103,13 @@ export interface FileInfo {
   symlinkTarget?: string
 }
 
+export interface ListPagedResult {
+  files: FileInfo[]
+  nextCursor?: string
+  hasMore: boolean
+  total?: number
+}
+
 // 窗口类型（使用 string 以支持动态注册新应用）
 export type WindowType = string
 
@@ -119,6 +126,8 @@ export interface PathViewState {
   files: FileInfo[]
   scrollTop: number
   timestamp: number
+  nextCursor?: string
+  hasMore?: boolean
 }
 
 // 文件管理器标签页
@@ -207,6 +216,7 @@ export interface ContextMenuItemConfig {
   visible?: boolean | string
   dividerAfter?: boolean | string
   children?: ContextMenuEntry[]    // 子菜单
+  shortcut?: string                // 快捷键提示 (如 F5, Cmd+C)
 }
 
 // 右键菜单头部（不可点击的信息行）

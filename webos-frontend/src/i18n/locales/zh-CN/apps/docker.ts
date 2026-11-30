@@ -64,6 +64,7 @@ const docker = {
             unavailable: {
               title: 'Docker 不可用',
               description: '请确认 Docker 已安装并正在运行',
+              retry: '重新检测',
             },
           },
           common: {

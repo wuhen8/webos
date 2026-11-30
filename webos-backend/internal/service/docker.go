@@ -23,8 +23,10 @@ import (
 
 // DockerService handles Docker business logic via the Docker Engine SDK.
 type DockerService struct {
+	cliMu     sync.RWMutex
 	cli       *client.Client
 	available bool
+	lastCheck time.Time
 
 	statsMu    sync.RWMutex
 	statsCache map[string]*containerStats // keyed by short ID (12 chars)
@@ -131,38 +133,133 @@ func GetDockerService() *DockerService {
 	return dockerInstance
 }
 
-// newDockerService creates a new DockerService instance.
+// newDockerService creates a new DockerService instance (lazy initialized).
 func newDockerService() *DockerService {
-	s := &DockerService{
+	return &DockerService{
 		statsCache:   make(map[string]*containerStats),
 		streamCancel: make(map[string]context.CancelFunc),
 	}
+}
+
+// client returns the active Docker SDK client under read lock.
+func (s *DockerService) client() *client.Client {
+	s.cliMu.RLock()
+	defer s.cliMu.RUnlock()
+	return s.cli
+}
+
+// markUnavailable marks the service as unavailable and cleans up the client.
+func (s *DockerService) markUnavailable() {
+	s.cliMu.Lock()
+	s.available = false
+	if s.cli != nil {
+		s.cli.Close()
+		s.cli = nil
+	}
+	s.cliMu.Unlock()
+}
+
+// handleErr inspects the error and marks Docker unavailable if it is a disconnection error.
+func (s *DockerService) handleErr(err error) error {
+	if err != nil {
+		errStr := err.Error()
+		if strings.Contains(errStr, "cannot connect") ||
+			strings.Contains(errStr, "connection refused") ||
+			strings.Contains(errStr, "is the docker daemon running") ||
+			strings.Contains(errStr, "broken pipe") {
+			s.markUnavailable()
+		}
+	}
+	return err
+}
+
+// IsAvailable checks if Docker is available, attempting on-demand reconnection if currently unavailable.
+func (s *DockerService) IsAvailable() bool {
+	s.cliMu.RLock()
+	if s.available && s.cli != nil {
+		s.cliMu.RUnlock()
+		return true
+	}
+	s.cliMu.RUnlock()
+
+	return s.checkAndConnect(false)
+}
+
+// CheckAvailableNow forces an immediate check and reconnection regardless of cooldown.
+func (s *DockerService) CheckAvailableNow() bool {
+	return s.checkAndConnect(true)
+}
+
+// ResetCheckCooldown clears the cooldown timer so the next check happens immediately.
+func (s *DockerService) ResetCheckCooldown() {
+	s.cliMu.Lock()
+	s.lastCheck = time.Time{}
+	s.cliMu.Unlock()
+}
+
+func (s *DockerService) checkAndConnect(force bool) bool {
+	s.cliMu.Lock()
+	defer s.cliMu.Unlock()
+
+	if !force && s.available && s.cli != nil {
+		return true
+	}
+
+	// 5-second cooldown on failed checks to avoid blocking frequent polling loops
+	if !force && time.Since(s.lastCheck) < 5*time.Second {
+		return s.available
+	}
+	s.lastCheck = time.Now()
+
+	// If existing client is present, test ping
+	if s.cli != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if _, err := s.cli.Ping(ctx); err == nil {
+			cancel()
+			s.available = true
+			return true
+		}
+		cancel()
+		s.cli.Close()
+		s.cli = nil
+	}
+
+	// Create new client from environment
 	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
 	if err != nil {
-		return s
+		s.available = false
+		return false
 	}
-	// Quick ping to verify daemon is reachable
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
+
 	if _, err := cli.Ping(ctx); err != nil {
 		cli.Close()
-		return s
+		s.available = false
+		return false
 	}
+
 	s.cli = cli
 	s.available = true
-	return s
+
+	// Ensure default network asynchronously once available
+	go s.EnsureDefaultNetwork()
+
+	return true
 }
 
 // EnsureDefaultNetwork creates the webos-network bridge network if it doesn't already exist.
 func (s *DockerService) EnsureDefaultNetwork() {
-	if !s.available {
+	cli := s.client()
+	if cli == nil {
 		return
 	}
 	const name = "webos-network"
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	// Check if network already exists
-	networks, err := s.cli.NetworkList(ctx, network.ListOptions{})
+	networks, err := cli.NetworkList(ctx, network.ListOptions{})
 	if err != nil {
 		return
 	}
@@ -172,14 +269,9 @@ func (s *DockerService) EnsureDefaultNetwork() {
 		}
 	}
 	// Create the network
-	s.cli.NetworkCreate(ctx, name, network.CreateOptions{
+	cli.NetworkCreate(ctx, name, network.CreateOptions{
 		Driver: "bridge",
 	})
-}
-
-// IsAvailable checks if Docker is available.
-func (s *DockerService) IsAvailable() bool {
-	return s.available
 }
 
 // errNotAvailable is returned when Docker is not reachable.
@@ -187,7 +279,7 @@ var errNotAvailable = fmt.Errorf("Docker is not available")
 
 // checkAvailable returns an error if Docker is not available.
 func (s *DockerService) checkAvailable() error {
-	if !s.available {
+	if !s.IsAvailable() {
 		return errNotAvailable
 	}
 	return nil
@@ -228,9 +320,13 @@ func (s *DockerService) GetInfo() (interface{}, error) {
 	if err := s.checkAvailable(); err != nil {
 		return nil, err
 	}
-	info, err := s.cli.Info(context.Background())
+	cli := s.client()
+	if cli == nil {
+		return nil, errNotAvailable
+	}
+	info, err := cli.Info(context.Background())
 	if err != nil {
-		return nil, err
+		return nil, s.handleErr(err)
 	}
 	// Convert to generic map to keep handler interface unchanged
 	raw, _ := json.Marshal(info)
@@ -244,9 +340,13 @@ func (s *DockerService) ListContainers(all bool) ([]ContainerDTO, error) {
 	if err := s.checkAvailable(); err != nil {
 		return nil, err
 	}
-	containers, err := s.cli.ContainerList(context.Background(), container.ListOptions{All: all})
+	cli := s.client()
+	if cli == nil {
+		return nil, errNotAvailable
+	}
+	containers, err := cli.ContainerList(context.Background(), container.ListOptions{All: all})
 	if err != nil {
-		return nil, err
+		return nil, s.handleErr(err)
 	}
 
 	result := make([]ContainerDTO, 0, len(containers))
@@ -353,9 +453,13 @@ func (s *DockerService) ListImages() ([]ImageDTO, error) {
 	if err := s.checkAvailable(); err != nil {
 		return nil, err
 	}
-	images, err := s.cli.ImageList(context.Background(), image.ListOptions{All: false})
+	cli := s.client()
+	if cli == nil {
+		return nil, errNotAvailable
+	}
+	images, err := cli.ImageList(context.Background(), image.ListOptions{All: false})
 	if err != nil {
-		return nil, err
+		return nil, s.handleErr(err)
 	}
 
 	result := make([]ImageDTO, 0, len(images))
@@ -396,15 +500,19 @@ func (s *DockerService) GetContainerLogs(id, tail string) (string, error) {
 	if err := s.checkAvailable(); err != nil {
 		return "", err
 	}
+	cli := s.client()
+	if cli == nil {
+		return "", errNotAvailable
+	}
 	opts := container.LogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
 		Tail:       tail,
 		Timestamps: true,
 	}
-	reader, err := s.cli.ContainerLogs(context.Background(), id, opts)
+	reader, err := cli.ContainerLogs(context.Background(), id, opts)
 	if err != nil {
-		return "", fmt.Errorf("get logs failed: %w", err)
+		return "", fmt.Errorf("get logs failed: %w", s.handleErr(err))
 	}
 	defer reader.Close()
 
@@ -418,6 +526,10 @@ func (s *DockerService) StreamContainerLogs(ctx context.Context, id, tail string
 	if err := s.checkAvailable(); err != nil {
 		return err
 	}
+	cli := s.client()
+	if cli == nil {
+		return errNotAvailable
+	}
 	opts := container.LogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
@@ -425,9 +537,9 @@ func (s *DockerService) StreamContainerLogs(ctx context.Context, id, tail string
 		Timestamps: true,
 		Follow:     true,
 	}
-	reader, err := s.cli.ContainerLogs(ctx, id, opts)
+	reader, err := cli.ContainerLogs(ctx, id, opts)
 	if err != nil {
-		return fmt.Errorf("stream logs failed: %w", err)
+		return fmt.Errorf("stream logs failed: %w", s.handleErr(err))
 	}
 	defer reader.Close()
 
@@ -512,7 +624,7 @@ func demuxLogs(r io.Reader) (string, error) {
 
 // StartStats starts the stats collection. Reference counted.
 func (s *DockerService) StartStats() {
-	if !s.available {
+	if !s.IsAvailable() {
 		return
 	}
 	s.statsMu.Lock()
@@ -578,11 +690,16 @@ func (s *DockerService) runStats(stop chan struct{}) {
 
 // syncStreams ensures there is exactly one streaming goroutine per running container.
 func (s *DockerService) syncStreams(stop chan struct{}) {
+	cli := s.client()
+	if cli == nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	containers, err := s.cli.ContainerList(ctx, container.ListOptions{All: false})
+	containers, err := cli.ContainerList(ctx, container.ListOptions{All: false})
 	if err != nil {
+		s.handleErr(err)
 		return
 	}
 
@@ -641,8 +758,13 @@ func (s *DockerService) streamContainerStats(ctx context.Context, containerID st
 		default:
 		}
 
-		resp, err := s.cli.ContainerStats(ctx, containerID, true)
+		cli := s.client()
+		if cli == nil {
+			return
+		}
+		resp, err := cli.ContainerStats(ctx, containerID, true)
 		if err != nil {
+			s.handleErr(err)
 			return
 		}
 
@@ -1054,9 +1176,13 @@ func (s *DockerService) PullImage(ctx context.Context, imageName string, onProgr
 	if err := s.checkAvailable(); err != nil {
 		return err
 	}
-	reader, err := s.cli.ImagePull(ctx, imageName, image.PullOptions{})
+	cli := s.client()
+	if cli == nil {
+		return errNotAvailable
+	}
+	reader, err := cli.ImagePull(ctx, imageName, image.PullOptions{})
 	if err != nil {
-		return err
+		return s.handleErr(err)
 	}
 	defer reader.Close()
 
@@ -1133,9 +1259,13 @@ func (s *DockerService) ListNetworks() ([]NetworkDTO, error) {
 	if err := s.checkAvailable(); err != nil {
 		return nil, err
 	}
-	networks, err := s.cli.NetworkList(context.Background(), network.ListOptions{})
+	cli := s.client()
+	if cli == nil {
+		return nil, errNotAvailable
+	}
+	networks, err := cli.NetworkList(context.Background(), network.ListOptions{})
 	if err != nil {
-		return nil, err
+		return nil, s.handleErr(err)
 	}
 	result := make([]NetworkDTO, 0, len(networks))
 	for _, n := range networks {
@@ -1170,9 +1300,13 @@ func (s *DockerService) InspectNetwork(id string) (interface{}, error) {
 	if err := s.checkAvailable(); err != nil {
 		return nil, err
 	}
-	res, err := s.cli.NetworkInspect(context.Background(), id, network.InspectOptions{})
+	cli := s.client()
+	if cli == nil {
+		return nil, errNotAvailable
+	}
+	res, err := cli.NetworkInspect(context.Background(), id, network.InspectOptions{})
 	if err != nil {
-		return nil, err
+		return nil, s.handleErr(err)
 	}
 	raw, _ := json.Marshal(res)
 	var result interface{}
@@ -1185,13 +1319,17 @@ func (s *DockerService) CreateNetwork(name, driver string) error {
 	if err := s.checkAvailable(); err != nil {
 		return err
 	}
+	cli := s.client()
+	if cli == nil {
+		return errNotAvailable
+	}
 	if driver == "" {
 		driver = "bridge"
 	}
-	_, err := s.cli.NetworkCreate(context.Background(), name, network.CreateOptions{
+	_, err := cli.NetworkCreate(context.Background(), name, network.CreateOptions{
 		Driver: driver,
 	})
-	return err
+	return s.handleErr(err)
 }
 
 // RemoveNetwork removes a Docker network by ID.
@@ -1199,7 +1337,11 @@ func (s *DockerService) RemoveNetwork(id string) error {
 	if err := s.checkAvailable(); err != nil {
 		return err
 	}
-	return s.cli.NetworkRemove(context.Background(), id)
+	cli := s.client()
+	if cli == nil {
+		return errNotAvailable
+	}
+	return s.handleErr(cli.NetworkRemove(context.Background(), id))
 }
 
 // --- Volume operations ---
@@ -1218,9 +1360,13 @@ func (s *DockerService) ListVolumes() ([]VolumeDTO, error) {
 	if err := s.checkAvailable(); err != nil {
 		return nil, err
 	}
-	resp, err := s.cli.VolumeList(context.Background(), volume.ListOptions{})
+	cli := s.client()
+	if cli == nil {
+		return nil, errNotAvailable
+	}
+	resp, err := cli.VolumeList(context.Background(), volume.ListOptions{})
 	if err != nil {
-		return nil, err
+		return nil, s.handleErr(err)
 	}
 	result := make([]VolumeDTO, 0, len(resp.Volumes))
 	for _, v := range resp.Volumes {
@@ -1240,9 +1386,13 @@ func (s *DockerService) InspectVolume(name string) (interface{}, error) {
 	if err := s.checkAvailable(); err != nil {
 		return nil, err
 	}
-	res, _, err := s.cli.VolumeInspectWithRaw(context.Background(), name)
+	cli := s.client()
+	if cli == nil {
+		return nil, errNotAvailable
+	}
+	res, _, err := cli.VolumeInspectWithRaw(context.Background(), name)
 	if err != nil {
-		return nil, err
+		return nil, s.handleErr(err)
 	}
 	raw, _ := json.Marshal(res)
 	var result interface{}
@@ -1255,12 +1405,16 @@ func (s *DockerService) CreateVolume(name, driver string) error {
 	if err := s.checkAvailable(); err != nil {
 		return err
 	}
+	cli := s.client()
+	if cli == nil {
+		return errNotAvailable
+	}
 	opts := volume.CreateOptions{Name: name}
 	if driver != "" {
 		opts.Driver = driver
 	}
-	_, err := s.cli.VolumeCreate(context.Background(), opts)
-	return err
+	_, err := cli.VolumeCreate(context.Background(), opts)
+	return s.handleErr(err)
 }
 
 // RemoveVolume removes a Docker volume by name.
@@ -1268,7 +1422,11 @@ func (s *DockerService) RemoveVolume(name string, force bool) error {
 	if err := s.checkAvailable(); err != nil {
 		return err
 	}
-	return s.cli.VolumeRemove(context.Background(), name, force)
+	cli := s.client()
+	if cli == nil {
+		return errNotAvailable
+	}
+	return s.handleErr(cli.VolumeRemove(context.Background(), name, force))
 }
 
 // MergeComposeProjects merges running compose projects with scanned ones from disk,

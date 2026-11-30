@@ -30,6 +30,7 @@ interface DesktopLayoutStore {
   getItemById: (id: string) => DesktopItem | undefined
   checkCollision: (item: DesktopItem, excludeId?: string) => DesktopItem[]
   findNearestFreePosition: (item: DesktopItem, preferredX: number, preferredY: number) => { x: number; y: number }
+  cleanUpDesktop: (sortBy?: 'name' | 'date' | 'size' | 'kind') => void
 }
 
 const TOP_BAR_HEIGHT = 30
@@ -67,7 +68,13 @@ export const useDesktopLayoutStore = create<DesktopLayoutStore>((set, get) => ({
     const state = get()
 
     // 检查是否已存在
-    if (state.items.find(i => i.id === item.id)) {
+    const existing = state.items.find(i => i.id === item.id)
+    if (existing) {
+      if (item.file && existing.file !== item.file) {
+        set((state) => ({
+          items: state.items.map(i => i.id === item.id ? { ...i, file: item.file } : i),
+        }))
+      }
       return
     }
 
@@ -235,6 +242,61 @@ export const useDesktopLayoutStore = create<DesktopLayoutStore>((set, get) => ({
 
     // 如果找不到空闲位置，返回首选位置
     return { x: preferredX, y: preferredY }
+  },
+
+  cleanUpDesktop: (sortBy = 'name') => {
+    const state = get()
+    const ITEM_W = 90
+    const ITEM_H = 90
+    const GAP_X = 16
+    const GAP_Y = 16
+
+    const fileItems = state.items.filter(i => i.type === 'file' && i.file)
+    const widgetItems = state.items.filter(i => i.type === 'widget')
+
+    // 按指定字段排序
+    const sorted = [...fileItems].sort((a, b) => {
+      const fa = a.file!
+      const fb = b.file!
+      if (sortBy === 'date') {
+        return (new Date(fb.modifiedTime).getTime() || 0) - (new Date(fa.modifiedTime).getTime() || 0)
+      }
+      if (sortBy === 'size') {
+        return (fb.size || 0) - (fa.size || 0)
+      }
+      if (sortBy === 'kind') {
+        if (fa.isDir !== fb.isDir) return fa.isDir ? -1 : 1
+        return (fa.extension || '').localeCompare(fb.extension || '') || fa.name.localeCompare(fb.name)
+      }
+      // 默认按名称排序，文件夹优先
+      if (fa.isDir !== fb.isDir) return fa.isDir ? -1 : 1
+      return fa.name.localeCompare(fb.name)
+    })
+
+    const availableHeight = window.innerHeight - TOP_BAR_HEIGHT - DOCK_HEIGHT - PADDING * 2
+    const rows = Math.max(1, Math.floor(availableHeight / (ITEM_H + GAP_Y)))
+
+    let col = 0
+    let row = 0
+
+    const updatedFiles = sorted.map(item => {
+      const x = PADDING + col * (ITEM_W + GAP_X)
+      const y = PADDING + row * (ITEM_H + GAP_Y)
+
+      row++
+      if (row >= rows) {
+        row = 0
+        col++
+      }
+
+      return {
+        ...item,
+        x,
+        y,
+      }
+    })
+
+    set({ items: [...updatedFiles, ...widgetItems] })
   },
 }))
 

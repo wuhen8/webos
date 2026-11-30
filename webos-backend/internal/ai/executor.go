@@ -484,11 +484,12 @@ func (e *AIExecutor) processMessage(row *database.AIQueueRow) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	e.setConversationRunning(row.ConvID, cancel)
 	e.broadcastStatus()
+	sink := ChatSink(&targetedChatSink{sinkID: row.ClientID, sink: e.broadcastSink})
 
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[AIExecutor] HandleChat panicked: %v", r)
-			e.broadcastSink.OnError(row.ConvID, fmt.Errorf("AI 执行异常: %v", r))
+			sink.OnError(row.ConvID, fmt.Errorf("AI 执行异常: %v", r))
 		}
 		if err := database.CompleteAIQueueItem(row.ID); err != nil {
 			log.Printf("[AIExecutor] failed to complete queue item %d: %v", row.ID, err)
@@ -498,10 +499,6 @@ func (e *AIExecutor) processMessage(row *database.AIQueueRow) {
 		e.broadcastStatus()
 	}()
 
-	sink := ChatSink(e.broadcastSink)
-	if row.ClientID != "" {
-		sink = &targetedChatSink{sinkID: row.ClientID, sink: e.broadcastSink}
-	}
 	e.handleChatFn(ctx, row.ConvID, row.Content, row.ClientID, row.ProviderID, row.Model, sink)
 }
 

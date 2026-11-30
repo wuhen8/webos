@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from "react"
 import { useTranslation } from 'react-i18next'
-import { ArrowLeft, ArrowRight, ArrowUp, FilePlus, FolderPlus, Upload, Download, Search, X, MoreHorizontal, List, LayoutGrid, ArrowDownAZ, Check, CheckSquare, Copy, Scissors, Trash2, Archive, XCircle, CheckCheck, ClipboardPaste } from "lucide-react"
+import { ArrowLeft, ArrowRight, ArrowUp, FilePlus, FolderPlus, Upload, FolderUp, Download, Search, X, MoreHorizontal, List, LayoutGrid, ArrowDownAZ, Check, CheckSquare, Copy, Scissors, Trash2, Archive, XCircle, CheckCheck, ClipboardPaste } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
   DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator,
@@ -39,6 +39,8 @@ interface ToolbarProps {
   onNewFile: () => void
   onNewFolder: () => void
   onUpload: () => void
+  onUploadFile?: () => void
+  onUploadFolder?: () => void
   onOfflineDownload: () => void
   onContextMenu: (e: React.MouseEvent) => void
   searchKeyword: string
@@ -65,7 +67,7 @@ interface ToolbarProps {
 export function Toolbar({
   canGoBack, canGoForward, currentPath,
   goBack, goForward, navigateTo,
-  onNewFile, onNewFolder, onUpload, onOfflineDownload, onContextMenu,
+  onNewFile, onNewFolder, onUpload, onUploadFile, onUploadFolder, onOfflineDownload, onContextMenu,
   searchKeyword, onSearchChange, viewMode, onViewModeChange,
   sortField, sortDirection, onSortClick,
   multiSelectMode, onToggleMultiSelect, selectedCount = 0,
@@ -201,8 +203,11 @@ export function Toolbar({
             <DropdownMenuItem onClick={onNewFolder}>
               <FolderPlus className="h-4 w-4" /><span className="ml-2">{t('apps.fileManager.toolbar.newFolder')}</span>
             </DropdownMenuItem>
-            <DropdownMenuItem onClick={onUpload}>
-              <Upload className="h-4 w-4" /><span className="ml-2">{t('apps.fileManager.toolbar.upload')}</span>
+            <DropdownMenuItem onClick={onUploadFile || onUpload}>
+              <Upload className="h-4 w-4" /><span className="ml-2">{t('apps.fileManager.toolbar.uploadFile')}</span>
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={onUploadFolder}>
+              <FolderUp className="h-4 w-4" /><span className="ml-2">{t('apps.fileManager.toolbar.uploadFolder')}</span>
             </DropdownMenuItem>
             <DropdownMenuItem onClick={onOfflineDownload}>
               <Download className="h-4 w-4" /><span className="ml-2">{t('apps.fileManager.toolbar.offlineDownload')}</span>

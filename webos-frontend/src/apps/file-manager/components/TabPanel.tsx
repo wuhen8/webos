@@ -46,6 +46,7 @@ export function TabPanel({ windowId, tabIndex, tab, isActive, onFileCountChange 
   const dropZoneRef = useRef<HTMLDivElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const folderInputRef = useRef<HTMLInputElement>(null)
   const [loading, setLoading] = useState(false)
   const [isDraggingFile, setIsDraggingFile] = useState(false)
   const [editPath, setEditPath] = useState(false)
@@ -78,7 +79,12 @@ export function TabPanel({ windowId, tabIndex, tab, isActive, onFileCountChange 
   const saveCurrentViewState = useCallback(() => {
     const scrollEl = dropZoneRef.current
     const scrollTop = scrollEl?.scrollTop ?? 0
-    const newCache = setPathCache(pathCache, currentPath, { files, scrollTop })
+    const newCache = setPathCache(pathCache, currentPath, {
+      files,
+      scrollTop,
+      nextCursor: nextCursorRef.current,
+      hasMore: hasMoreRef.current,
+    })
     updateFmTabState(windowId, tabIndex, { pathCache: newCache })
   }, [pathCache, currentPath, files, windowId, tabIndex, updateFmTabState])
 
@@ -132,11 +138,24 @@ export function TabPanel({ windowId, tabIndex, tab, isActive, onFileCountChange 
   currentPathRef.current = currentPath
   const pathCacheRef = useRef(pathCache)
   pathCacheRef.current = pathCache
+  const [hasMore, setHasMore] = useState(false)
+  const hasMoreRef = useRef(false)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const isLoadingMoreRef = useRef(false)
+  const nextCursorRef = useRef<string>("")
 
   const loadFiles = useCallback(async (path = currentPath) => {
     try {
       if (filesRef.current.length === 0) setLoading(true)
-      const rawList = await fsApi.list(activeNodeId, path)
+      nextCursorRef.current = ""
+      const res = await fsApi.list(activeNodeId, path, { limit: 400 })
+      const rawList = Array.isArray(res) ? res : (res?.files ?? [])
+      const nextCursor = Array.isArray(res) ? '' : (res?.nextCursor ?? '')
+      const more = Array.isArray(res) ? false : !!res?.hasMore
+      nextCursorRef.current = nextCursor
+      hasMoreRef.current = more
+      setHasMore(more)
+
       const fileList = (Array.isArray(rawList) ? rawList : []).map((f: FileInfo) => ({ ...f, nodeId: activeNodeId }))
       setFiles(fileList)
       filesRef.current = fileList
@@ -148,6 +167,8 @@ export function TabPanel({ windowId, tabIndex, tab, isActive, onFileCountChange 
       console.error("Failed to load file list:", error)
       setFiles([])
       filesRef.current = []
+      hasMoreRef.current = false
+      setHasMore(false)
     } finally {
       setLoading(false)
     }
@@ -156,35 +177,85 @@ export function TabPanel({ windowId, tabIndex, tab, isActive, onFileCountChange 
   // Silent refresh: no loading state, with race condition check
   const loadFilesSilent = useCallback(async (path: string) => {
     try {
-      const rawList = await fsApi.list(activeNodeId, path)
-      const fileList = (Array.isArray(rawList) ? rawList : []).map((f: FileInfo) => ({ ...f, nodeId: activeNodeId }))
+      const res = await fsApi.list(activeNodeId, path, { limit: 400 })
+      const rawList = Array.isArray(res) ? res : (res?.files ?? [])
+      const nextCursor = Array.isArray(res) ? '' : (res?.nextCursor ?? '')
+      const more = Array.isArray(res) ? false : !!res?.hasMore
       if (path !== currentPathRef.current) return // stale response, discard
+      if (filesRef.current.length > rawList.length) return // 绝不截断覆盖已经加载的多页数据
+      nextCursorRef.current = nextCursor
+      hasMoreRef.current = more
+      setHasMore(more)
+
+      const fileList = (Array.isArray(rawList) ? rawList : []).map((f: FileInfo) => ({ ...f, nodeId: activeNodeId }))
       setFiles(fileList)
       filesRef.current = fileList
       const scrollTop = dropZoneRef.current?.scrollTop ?? 0
-      const newCache = setPathCache(pathCacheRef.current, path, { files: fileList, scrollTop })
+      const newCache = setPathCache(pathCacheRef.current, path, {
+        files: fileList,
+        scrollTop,
+        nextCursor,
+        hasMore: more,
+      })
       updateFmTabState(windowId, tabIndex, { pathCache: newCache })
     } catch (error) {
       console.error("Silent refresh failed:", error)
     }
   }, [activeNodeId, windowId, tabIndex, updateFmTabState])
 
+  const loadMoreFiles = useCallback(async () => {
+    if (isLoadingMoreRef.current || !hasMoreRef.current || !nextCursorRef.current) return
+    isLoadingMoreRef.current = true
+    setLoadingMore(true)
+    try {
+      const res = await fsApi.list(activeNodeId, currentPathRef.current, { limit: 400, cursor: nextCursorRef.current })
+      const rawList = Array.isArray(res) ? res : (res?.files ?? [])
+      const nextCursor = Array.isArray(res) ? '' : (res?.nextCursor ?? '')
+      const more = Array.isArray(res) ? false : !!res?.hasMore
+      nextCursorRef.current = nextCursor
+      hasMoreRef.current = more
+      setHasMore(more)
+
+      const addedList = (Array.isArray(rawList) ? rawList : []).map((f: FileInfo) => ({ ...f, nodeId: activeNodeId }))
+      setFiles(prev => {
+        const seen = new Set(prev.map(p => p.path))
+        const filteredNew = addedList.filter(f => !seen.has(f.path))
+        const next = [...prev, ...filteredNew]
+        filesRef.current = next
+        return next
+      })
+    } catch (err) {
+      console.error("Failed to load more files:", err)
+    } finally {
+      isLoadingMoreRef.current = false
+      setLoadingMore(false)
+    }
+  }, [activeNodeId])
+
   // On path or node change: restore from cache or load fresh
   useEffect(() => {
     const [cached, touchedCache] = getPathCache(pathCacheRef.current, currentPath)
     if (cached && activeNodeId === (cached.files?.[0]?.nodeId ?? activeNodeId)) {
-      // Cache hit (same node): render immediately, then silent refresh
+      // Cache hit (same node): 完整恢复已加载的所有文件列表、滚动高度和游标
       setFiles(cached.files)
       filesRef.current = cached.files
       pendingScrollRef.current = cached.scrollTop
+      nextCursorRef.current = cached.nextCursor || ""
+      hasMoreRef.current = !!cached.hasMore
+      setHasMore(!!cached.hasMore)
       setLoading(false)
       updateFmTabState(windowId, tabIndex, { pathCache: touchedCache })
-      loadFilesSilent(currentPath)
+      if ((cached.files?.length ?? 0) <= 400) {
+        loadFilesSilent(currentPath)
+      }
     } else {
       // Cache miss or node changed: clear and load with loading state
       setFiles([])
       filesRef.current = []
       pendingScrollRef.current = null
+      nextCursorRef.current = ""
+      hasMoreRef.current = false
+      setHasMore(false)
       loadFiles(currentPath)
     }
   }, [currentPath, activeNodeId]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -260,7 +331,7 @@ export function TabPanel({ windowId, tabIndex, tab, isActive, onFileCountChange 
   const actions = useFileActions({
     files, filesRef, selectedFiles, setSelectedFiles, currentPath, activeNodeId,
     clipboard, setClipboard, loadFiles, navigateTo, toast, showConfirm,
-    closeGlobalMenu, findOrCreateEditorWindow, fileInputRef, windowId,
+    closeGlobalMenu, findOrCreateEditorWindow, fileInputRef, folderInputRef, windowId,
   })
 
   // Inline create focus
@@ -325,12 +396,14 @@ export function TabPanel({ windowId, tabIndex, tab, isActive, onFileCountChange 
     })
   }
 
-  // Drag-drop move handler
   const handleMoveFiles = useCallback((srcNodeId: string, paths: string[], destPath: string) => {
     if (paths.length === 0) return
     fsApi.move(srcNodeId, paths, destPath, activeNodeId)
     setSelectedFiles(new Set())
     toast({ title: t('apps.fileManager.actions.moveTaskSubmitted'), description: t('apps.fileManager.actions.moveTaskDescription', { count: paths.length }) })
+    if (destPath === '~/Desktop' || destPath.endsWith('/Desktop') || paths.some(p => p.startsWith('~/Desktop') || p.includes('/Desktop/'))) {
+      window.dispatchEvent(new CustomEvent('desktop:refresh'))
+    }
   }, [activeNodeId, setSelectedFiles, toast, t])
 
   const toggleMultiSelect = useCallback(() => {
@@ -390,6 +463,8 @@ export function TabPanel({ windowId, tabIndex, tab, isActive, onFileCountChange 
         onNewFile={() => { actions.setInlineCreate("file"); actions.setInlineName("") }}
         onNewFolder={() => { actions.setInlineCreate("folder"); actions.setInlineName("") }}
         onUpload={() => fileInputRef.current?.click()}
+        onUploadFile={() => fileInputRef.current?.click()}
+        onUploadFolder={() => folderInputRef.current?.click()}
         onOfflineDownload={() => setShowOfflineDownload(true)}
         onContextMenu={(e) => handleContextMenu(e)}
         searchKeyword={searchKeyword}
@@ -423,13 +498,16 @@ export function TabPanel({ windowId, tabIndex, tab, isActive, onFileCountChange 
         commitInlineRename={actions.commitInlineRename} setInlineRenamePath={actions.setInlineRenamePath}
         setSelectedFiles={setSelectedFiles} setIsDraggingFile={setIsDraggingFile}
         handleFileClick={actions.handleFileClick} handleFileDoubleClick={actions.handleFileDoubleClick}
-        handleUpload={actions.handleUpload} handleContextMenu={handleContextMenu}
+        handleUpload={actions.handleUpload} handleUploadBatch={actions.handleUploadBatch} handleContextMenu={handleContextMenu}
         viewMode={viewMode}
         activeNodeId={activeNodeId} currentPath={currentPath} onMoveFiles={handleMoveFiles}
         navigateTo={navigateTo}
         onScrollChange={handleScrollChange}
         sortField={sortField} sortDirection={sortDirection} onSortClick={handleSortClick}
         multiSelectMode={multiSelectMode}
+        hasMore={hasMore}
+        loadingMore={loadingMore}
+        onLoadMore={loadMoreFiles}
       />
 
       <PathBar
@@ -439,7 +517,42 @@ export function TabPanel({ windowId, tabIndex, tab, isActive, onFileCountChange 
         navigateTo={navigateTo} handleNavigateNode={handleNavigateNode}
       />
 
-      <input ref={fileInputRef} type="file" multiple className="hidden" onChange={async (e) => { const f = e.target.files; if (f) for (let i = 0; i < f.length; i++) await actions.handleUpload(f[i]); e.target.value = '' }} />
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={async (e) => {
+          const f = e.target.files
+          if (f && f.length > 0) {
+            const items = Array.from(f).map((file) => ({
+              file,
+              relativePath: (file as any).webkitRelativePath || file.name,
+            }))
+            await actions.handleUploadBatch(items)
+          }
+          e.target.value = ''
+        }}
+      />
+
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        {...({ webkitdirectory: '', directory: '' } as any)}
+        onChange={async (e) => {
+          const f = e.target.files
+          if (f && f.length > 0) {
+            const items = Array.from(f).map((file) => ({
+              file,
+              relativePath: (file as any).webkitRelativePath || file.name,
+            }))
+            await actions.handleUploadBatch(items)
+          }
+          e.target.value = ''
+        }}
+      />
 
       <OfflineDownloadDialog
         open={showOfflineDownload} onOpenChange={setShowOfflineDownload}

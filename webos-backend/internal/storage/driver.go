@@ -40,6 +40,25 @@ type Driver interface {
 	PresignPutURL(path string, expires time.Duration) (string, error)
 }
 
+// ListOptions specifies options for paged directory listing
+type ListOptions struct {
+	Limit  int    `json:"limit,omitempty"`
+	Cursor string `json:"cursor,omitempty"`
+}
+
+// ListResult holds the result of a paged directory listing
+type ListResult struct {
+	Files      []FileInfo `json:"files"`
+	NextCursor string     `json:"nextCursor,omitempty"`
+	HasMore    bool       `json:"hasMore"`
+	Total      int        `json:"total,omitempty"`
+}
+
+// PagedDriver is an optional interface for drivers that support paged directory listing.
+type PagedDriver interface {
+	ListPaged(path string, opts ListOptions) (*ListResult, error)
+}
+
 // UploadedPart describes a completed upload part.
 type UploadedPart struct {
 	PartNum int    `json:"partNum"`

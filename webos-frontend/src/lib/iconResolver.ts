@@ -35,6 +35,14 @@ import {
   Bot,
   Share2,
   Eye,
+  File,
+  FolderUp,
+  Maximize2,
+  ArrowUpDown,
+  Calendar,
+  FileText,
+  Sparkles,
+  RotateCw,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 
@@ -75,6 +83,14 @@ export const iconMap: Record<string, LucideIcon> = {
   Bot,
   Share2,
   Eye,
+  File,
+  FolderUp,
+  Maximize2,
+  ArrowUpDown,
+  Calendar,
+  FileText,
+  Sparkles,
+  RotateCw,
 }
 
 export function resolveIcon(iconName: string): LucideIcon {

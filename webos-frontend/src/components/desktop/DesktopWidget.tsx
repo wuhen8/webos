@@ -109,8 +109,30 @@ export function DesktopWidget({ item, widget, definition, position }: DesktopWid
         id: 'widget-menu',
         items: [
           {
+            id: 'widget-size-small',
+            label: t('widgets.sizes.small', { defaultValue: '小号尺寸 (S)' }),
+            icon: 'Square',
+            action: 'widget.size.small',
+          },
+          {
+            id: 'widget-size-medium',
+            label: t('widgets.sizes.medium', { defaultValue: '中号尺寸 (M)' }),
+            icon: 'AppWindow',
+            action: 'widget.size.medium',
+          },
+          {
+            id: 'widget-size-large',
+            label: t('widgets.sizes.large', { defaultValue: '大号尺寸 (L)' }),
+            icon: 'Maximize2',
+            action: 'widget.size.large',
+          },
+          {
+            id: 'widget-divider',
+            type: 'divider',
+          },
+          {
             id: 'widget-remove',
-            label: t('widgets.actions.remove'),
+            label: t('widgets.actions.remove', { defaultValue: '移除小组件' }),
             icon: 'Trash2',
             action: 'widget.remove',
             variant: 'danger',
@@ -118,9 +140,26 @@ export function DesktopWidget({ item, widget, definition, position }: DesktopWid
         ],
       },
       context: { widgetId: widget.id },
-      onAction: () => {
-        removeWidget(widget.id)
+      onAction: (action: string) => {
         closeGlobalMenu()
+        if (action === 'widget.remove') {
+          removeWidget(widget.id)
+        } else if (action === 'widget.size.small') {
+          const w = Math.max(definition.minSize.width, 160)
+          const h = Math.max(definition.minSize.height, 140)
+          updateWidget(widget.id, { size: { width: w, height: h } })
+          updateItemSize(item.id, w, h)
+        } else if (action === 'widget.size.medium') {
+          const w = Math.max(definition.minSize.width, 320)
+          const h = Math.max(definition.minSize.height, 140)
+          updateWidget(widget.id, { size: { width: w, height: h } })
+          updateItemSize(item.id, w, h)
+        } else if (action === 'widget.size.large') {
+          const w = Math.max(definition.minSize.width, 320)
+          const h = Math.max(definition.minSize.height, 280)
+          updateWidget(widget.id, { size: { width: w, height: h } })
+          updateItemSize(item.id, w, h)
+        }
       },
     })
   }

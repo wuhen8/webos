@@ -155,6 +155,52 @@ func (s *FileService) List(nodeID, path string) ([]storage.FileInfo, error) {
 	return files, nil
 }
 
+// ListPaged returns a paged list of files in the given path
+func (s *FileService) ListPaged(nodeID, path string, opts storage.ListOptions) (*storage.ListResult, error) {
+	driver, err := storage.GetDriver(nodeID)
+	if err != nil {
+		return nil, err
+	}
+
+	if path == "" {
+		path = "/"
+	}
+
+	var res *storage.ListResult
+	if pagedDriver, ok := driver.(storage.PagedDriver); ok {
+		res, err = pagedDriver.ListPaged(path, opts)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		// Fallback for drivers that don't implement PagedDriver
+		files, err := driver.List(path)
+		if err != nil {
+			return nil, err
+		}
+		res = &storage.ListResult{
+			Files:   files,
+			HasMore: false,
+			Total:   len(files),
+		}
+	}
+
+	if res.Files == nil {
+		res.Files = []storage.FileInfo{}
+	}
+
+	// Hide .trash directory from listings
+	filtered := res.Files[:0]
+	for _, f := range res.Files {
+		if !IsTrashDir(f.Name) {
+			filtered = append(filtered, f)
+		}
+	}
+	res.Files = filtered
+
+	return res, nil
+}
+
 // Read reads the content of a file
 func (s *FileService) Read(nodeID, path string) ([]byte, error) {
 	driver, err := storage.GetDriver(nodeID)

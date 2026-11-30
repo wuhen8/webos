@@ -13,13 +13,14 @@ import FileInfoContent from "../FileInfoContent"
 import OpenWithDialogContent from "./OpenWithDialog"
 import { ExtractPasswordDialog } from "./ExtractPasswordDialog"
 import type { FileActionsContext } from "./types"
+import { resolveTargetDir } from "@/utils/uploadScanner"
 
 export function useFileActions(ctx: FileActionsContext) {
   const { t } = useTranslation()
   const {
     files, filesRef, selectedFiles, setSelectedFiles, currentPath, activeNodeId,
     clipboard, setClipboard, loadFiles, navigateTo, toast, showConfirm,
-    closeGlobalMenu, findOrCreateEditorWindow, fileInputRef, windowId,
+    closeGlobalMenu, findOrCreateEditorWindow, fileInputRef, folderInputRef, windowId,
   } = ctx
 
   const [inlineCreate, setInlineCreate] = useState<"file" | "folder" | null>(null)
@@ -144,46 +145,222 @@ export function useFileActions(ctx: FileActionsContext) {
     }
   }
 
-  const handleUpload = async (file: File) => {
-    if (!file) return
-    if (fsApi.isChunkedUpload(file)) {
-      try { await fsApi.uploadChunked(activeNodeId, currentPath, file); loadFiles() } catch {}
+  const handleUploadBatch = async (
+    items: Array<{ file: File; relativePath?: string }>,
+    emptyDirs?: string[],
+    targetBasePath?: string
+  ) => {
+    const basePath = targetBasePath ?? currentPath
+    if (!items.length && (!emptyDirs || !emptyDirs.length)) return
+
+    // 1. Create empty directories if any
+    if (emptyDirs && emptyDirs.length > 0) {
+      for (const emptyDir of emptyDirs) {
+        const { targetDir, fileName: dirName } = resolveTargetDir(basePath, emptyDir)
+        if (dirName) {
+          try {
+            await fsApi.mkdir(activeNodeId, targetDir, dirName)
+          } catch (err) {
+            console.warn('Failed to create empty directory:', emptyDir, err)
+          }
+        }
+      }
+    }
+
+    if (!items.length) {
+      loadFiles()
       return
     }
-    const taskId = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+
+    // 2. Single file upload
+    if (items.length === 1) {
+      const item = items[0]
+      const relPath = item.relativePath || (item.file as any).webkitRelativePath || item.file.name
+      const { targetDir, fileName } = resolveTargetDir(basePath, relPath)
+      const file = item.file
+
+      if (fsApi.isChunkedUpload(file)) {
+        try {
+          await fsApi.uploadChunked(activeNodeId, targetDir, file, undefined, undefined, fileName)
+          loadFiles()
+        } catch {}
+        return
+      }
+
+      const taskId = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      const upsertTask = useTaskStore.getState().upsertTask
+      const makeTask = (overrides: Partial<import('@/stores/taskStore').BackgroundTask>) => ({
+        id: taskId,
+        type: 'upload',
+        title: t('apps.fileManager.actions.uploadTaskTitle', { name: fileName }),
+        status: 'running' as const,
+        message: '',
+        createdAt: Date.now(),
+        progress: 0,
+        bytesCurrent: 0,
+        bytesTotal: file.size,
+        ...overrides,
+      })
+      upsertTask(makeTask({}))
+      try {
+        const onProgress = (loaded: number, total: number) => {
+          upsertTask(makeTask({ progress: total > 0 ? loaded / total : 0, bytesCurrent: loaded, bytesTotal: total }))
+        }
+        const uploadPath = targetDir.endsWith('/') ? targetDir + fileName : targetDir + '/' + fileName
+        let directUploaded = false
+        try {
+          const presignUrl = await fsApi.presign(activeNodeId, uploadPath, 'PUT')
+          if (presignUrl) {
+            await new Promise<void>((resolve, reject) => {
+              const xhr = new XMLHttpRequest()
+              xhr.open('PUT', presignUrl)
+              xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded, e.total) }
+              xhr.onload = () => xhr.status >= 200 && xhr.status < 300 ? resolve() : reject(new Error(`HTTP ${xhr.status}`))
+              xhr.onerror = () => reject(new Error('Network error'))
+              xhr.send(file)
+            })
+            directUploaded = true
+          }
+        } catch {}
+        if (!directUploaded) await fsApi.upload(activeNodeId, targetDir, file, onProgress, fileName)
+        upsertTask(makeTask({ status: 'success', progress: 1, bytesCurrent: file.size, doneAt: Date.now() }))
+        loadFiles()
+      } catch {
+        upsertTask(makeTask({ status: 'failed', message: t('apps.fileManager.actions.uploadFailed'), doneAt: Date.now() }))
+      }
+      return
+    }
+
+    // 3. Batch file / folder upload
+    const firstSegments = new Set(
+      items.map((it) => {
+        const rel = it.relativePath || (it.file as any).webkitRelativePath || ''
+        return rel.replace(/\\/g, '/').split('/')[0]
+      }).filter(Boolean)
+    )
+    const isSingleFolder = firstSegments.size === 1 && items.some(it => (it.relativePath || (it.file as any).webkitRelativePath || '').includes('/'))
+    const folderName = isSingleFolder ? Array.from(firstSegments)[0] : ''
+
+    const taskTitle = isSingleFolder
+      ? t('apps.fileManager.actions.uploadFolderTaskTitle', { name: folderName, count: items.length })
+      : t('apps.fileManager.actions.uploadBatchTaskTitle', { count: items.length })
+
+    const totalBytes = items.reduce((acc, it) => acc + (it.file.size || 0), 0)
+    const loadedBytesPerFile = new Array(items.length).fill(0)
+    let completedCount = 0
+    let failedCount = 0
+
+    const taskId = `upload-batch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     const upsertTask = useTaskStore.getState().upsertTask
     const makeTask = (overrides: Partial<import('@/stores/taskStore').BackgroundTask>) => ({
-      id: taskId, type: 'upload', title: t('apps.fileManager.actions.uploadTaskTitle', { name: file.name }),
-      status: 'running' as const, message: '', createdAt: Date.now(),
-      progress: 0, bytesCurrent: 0, bytesTotal: file.size, ...overrides,
+      id: taskId,
+      type: 'upload',
+      title: taskTitle,
+      status: 'running' as const,
+      message: '',
+      createdAt: Date.now(),
+      progress: 0,
+      bytesCurrent: 0,
+      bytesTotal: totalBytes,
+      itemCurrent: completedCount,
+      itemTotal: items.length,
+      ...overrides,
     })
     upsertTask(makeTask({}))
-    try {
-      const onProgress = (loaded: number, total: number) => {
-        upsertTask(makeTask({ progress: total > 0 ? loaded / total : 0, bytesCurrent: loaded, bytesTotal: total }))
-      }
-      const uploadPath = currentPath.endsWith('/') ? currentPath + file.name : currentPath + '/' + file.name
-      let directUploaded = false
-      try {
-        const presignUrl = await fsApi.presign(activeNodeId, uploadPath, 'PUT')
-        if (presignUrl) {
-          await new Promise<void>((resolve, reject) => {
-            const xhr = new XMLHttpRequest()
-            xhr.open('PUT', presignUrl)
-            xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded, e.total) }
-            xhr.onload = () => xhr.status >= 200 && xhr.status < 300 ? resolve() : reject(new Error(`HTTP ${xhr.status}`))
-            xhr.onerror = () => reject(new Error('Network error'))
-            xhr.send(file)
-          })
-          directUploaded = true
-        }
-      } catch {}
-      if (!directUploaded) await fsApi.upload(activeNodeId, currentPath, file, onProgress)
-      upsertTask(makeTask({ status: 'success', progress: 1, bytesCurrent: file.size, doneAt: Date.now() }))
-      loadFiles()
-    } catch {
-      upsertTask(makeTask({ status: 'failed', message: t('apps.fileManager.actions.uploadFailed'), doneAt: Date.now() }))
+
+    const updateBatchProgress = () => {
+      const currentTotalLoaded = loadedBytesPerFile.reduce((a, b) => a + b, 0)
+      const progress = totalBytes > 0 ? currentTotalLoaded / totalBytes : completedCount / items.length
+      upsertTask(
+        makeTask({
+          progress: Math.min(1, Math.max(0, progress)),
+          bytesCurrent: currentTotalLoaded,
+          itemCurrent: completedCount,
+        })
+      )
     }
+
+    // Upload with concurrency limit of 3
+    const CONCURRENCY = 3
+    let nextIndex = 0
+    const uploadWorker = async (): Promise<void> => {
+      while (nextIndex < items.length) {
+        const i = nextIndex++
+        const item = items[i]
+        const relPath = item.relativePath || (item.file as any).webkitRelativePath || item.file.name
+        const { targetDir, fileName } = resolveTargetDir(basePath, relPath)
+        const file = item.file
+
+        const onFileProgress = (loaded: number) => {
+          loadedBytesPerFile[i] = loaded
+          updateBatchProgress()
+        }
+
+        try {
+          if (fsApi.isChunkedUpload(file)) {
+            await fsApi.uploadChunked(activeNodeId, targetDir, file, undefined, onFileProgress, fileName)
+          } else {
+            let directUploaded = false
+            const uploadPath = targetDir.endsWith('/') ? targetDir + fileName : targetDir + '/' + fileName
+            try {
+              const presignUrl = await fsApi.presign(activeNodeId, uploadPath, 'PUT')
+              if (presignUrl) {
+                await new Promise<void>((resolve, reject) => {
+                  const xhr = new XMLHttpRequest()
+                  xhr.open('PUT', presignUrl)
+                  xhr.upload.onprogress = (e) => {
+                    if (e.lengthComputable) onFileProgress(e.loaded)
+                  }
+                  xhr.onload = () => xhr.status >= 200 && xhr.status < 300 ? resolve() : reject(new Error(`HTTP ${xhr.status}`))
+                  xhr.onerror = () => reject(new Error('Network error'))
+                  xhr.send(file)
+                })
+                directUploaded = true
+              }
+            } catch {}
+            if (!directUploaded) {
+              await fsApi.upload(activeNodeId, targetDir, file, onFileProgress, fileName)
+            }
+          }
+          loadedBytesPerFile[i] = file.size
+          completedCount++
+          updateBatchProgress()
+        } catch (err) {
+          failedCount++
+          console.error('File upload failed:', relPath, err)
+        }
+      }
+    }
+
+    const runners = Array.from({ length: Math.min(CONCURRENCY, items.length) }, () => uploadWorker())
+    await Promise.all(runners)
+
+    if (failedCount === 0) {
+      upsertTask(
+        makeTask({
+          status: 'success',
+          progress: 1,
+          bytesCurrent: totalBytes,
+          itemCurrent: items.length,
+          doneAt: Date.now(),
+        })
+      )
+    } else {
+      upsertTask(
+        makeTask({
+          status: 'failed',
+          message: t('apps.fileManager.actions.uploadPartialFailed', { count: failedCount }),
+          itemCurrent: completedCount,
+          doneAt: Date.now(),
+        })
+      )
+    }
+    loadFiles()
+  }
+
+  const handleUpload = async (file: File, relativePath?: string) => {
+    if (!file) return
+    await handleUploadBatch([{ file, relativePath }])
   }
 
   const handleDelete = async (filesToDelete: FileInfo[]) => {
@@ -191,6 +368,9 @@ export function useFileActions(ctx: FileActionsContext) {
       await fsApi.delete(activeNodeId, filesToDelete.map(f => f.path))
       setSelectedFiles(new Set())
       toast({ title: t('apps.fileManager.actions.deleteTaskSubmitted'), description: t('apps.fileManager.actions.deleteTaskDescription', { count: filesToDelete.length }) })
+      if (currentPath === '~/Desktop' || currentPath.endsWith('/Desktop') || filesToDelete.some(f => f.path.startsWith('~/Desktop') || f.path.includes('/Desktop/'))) {
+        window.dispatchEvent(new CustomEvent('desktop:refresh'))
+      }
     } catch (e: any) {
       toast({ title: t('apps.fileManager.actions.deleteFailed'), description: e?.message || t('apps.fileManager.actions.deleteError'), variant: "destructive" })
     }
@@ -295,6 +475,9 @@ export function useFileActions(ctx: FileActionsContext) {
       }
       setClipboard(null)
       setSelectedFiles(new Set())
+      if (currentPath === '~/Desktop' || currentPath.endsWith('/Desktop')) {
+        window.dispatchEvent(new CustomEvent('desktop:refresh'))
+      }
     } catch (e: any) {
       toast({ title: t('apps.fileManager.actions.operationFailed'), description: e?.message || t('apps.fileManager.actions.operationError'), variant: "destructive" })
     }
@@ -375,7 +558,13 @@ export function useFileActions(ctx: FileActionsContext) {
         break
       case 'fm.newFile': setInlineCreate("file"); setInlineName(""); break
       case 'fm.newFolder': setInlineCreate("folder"); setInlineName(""); break
-      case 'fm.upload': fileInputRef.current?.click(); break
+      case 'fm.upload':
+      case 'fm.uploadFile':
+        fileInputRef.current?.click()
+        break
+      case 'fm.uploadFolder':
+        folderInputRef?.current?.click()
+        break
       case 'fm.offlineDownload': break // handled by parent
       case 'fm.refresh': loadFiles(); break
       case 'fm.paste': handlePaste(); break
@@ -419,7 +608,7 @@ export function useFileActions(ctx: FileActionsContext) {
     inlineRenamePath, setInlineRenamePath, inlineRenameValue, setInlineRenameValue,
     inlineRenameOldName, inlineRenameInputRef, commitInlineRename, startRename,
     // file operations
-    handleFileClick, handleFileDoubleClick, handleUpload,
+    handleFileClick, handleFileDoubleClick, handleUpload, handleUploadBatch,
     handleCopy, handleCut, handlePaste, handleDelete, confirmDelete,
     handleExtract, handleCompress, handleDownload, handleShare,
     handleContextMenuAction,

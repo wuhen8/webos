@@ -1,5 +1,5 @@
 import { request, notify, registerMessageHandler, registerReconnectHook, registerDisconnectHook } from '@/stores/webSocketStore'
-import type { FileInfo } from '@/types'
+import type { FileInfo, ListPagedResult } from '@/types'
 
 const fsWatchHandlers = new Map<string, Set<(files: any[]) => void>>()
 
@@ -23,13 +23,17 @@ registerReconnectHook(() => {
 })
 
 registerDisconnectHook(() => {
-  fsWatchHandlers.clear()
+  // Preserve fsWatchHandlers so that registerReconnectHook can re-subscribe all active watchers
 })
 
+function listFiles(nodeId: string, path: string): Promise<FileInfo[]>
+function listFiles(nodeId: string, path: string, opts: { limit?: number; cursor?: string }): Promise<ListPagedResult>
+function listFiles(nodeId: string, path: string, opts?: { limit?: number; cursor?: string }): Promise<any> {
+  return request('fs.list', { nodeId, path, limit: opts?.limit, cursor: opts?.cursor })
+}
+
 export const fsService = {
-  list(nodeId: string, path: string): Promise<FileInfo[]> {
-    return request('fs.list', { nodeId, path })
-  },
+  list: listFiles,
   read(nodeId: string, path: string): Promise<{ path: string; content: string }> {
     return request('fs.read', { nodeId, path })
   },

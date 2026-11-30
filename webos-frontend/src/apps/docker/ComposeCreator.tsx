@@ -21,9 +21,14 @@ export default function ComposeCreator({ onClose, onSubmit, editMode, initialPro
   const dataDir = useSettingsStore((s) => s.dataDir)
   const composeBaseDir = dataDir ? dataDir + '/compose' : ''
   const defaultName = (!editMode && parsed) ? (parsed.services[0]?.name || "") : ""
+  const buildProjectDir = useCallback((name: string) => {
+    const trimmedName = name.trim()
+    if (!composeBaseDir || !trimmedName) return ""
+    return composeBaseDir.replace(/\/+$/, "") + "/" + trimmedName
+  }, [composeBaseDir])
   const [viewMode, setViewMode] = useState<"form" | "yaml">("form")
   const [projectName, setProjectName] = useState(defaultName)
-  const [projectDir, setProjectDir] = useState(initialProjectDir || (defaultName ? composeBaseDir.replace(/\/+$/, "") + "/" + defaultName : ""))
+  const [projectDir, setProjectDir] = useState(initialProjectDir || buildProjectDir(defaultName))
   const [services, setServices] = useState<ServiceConfig[]>(() => {
     if (parsed?.services) return parsed.services
     const svc = newService("web")
@@ -43,9 +48,8 @@ export default function ComposeCreator({ onClose, onSubmit, editMode, initialPro
 
   useEffect(() => {
     if (editMode) return
-    if (projectName.trim()) setProjectDir(composeBaseDir.replace(/\/+$/, "") + "/" + projectName.trim())
-    else setProjectDir("")
-  }, [projectName, composeBaseDir, editMode])
+    setProjectDir(buildProjectDir(projectName))
+  }, [projectName, buildProjectDir, editMode])
 
   const formToDoc = useCallback(
     () => buildDocFromForm(services, globalNetworks, globalVolumes, fullDoc),
@@ -142,7 +146,7 @@ export default function ComposeCreator({ onClose, onSubmit, editMode, initialPro
               <div>
                 <label className={labelClass}>{t('apps.docker.creator.projectDir')} <span className="text-red-400">*</span></label>
                 <input type="text" value={projectDir} onChange={(e) => setProjectDir(e.target.value)}
-                  placeholder={`${composeBaseDir}/my-project`} readOnly={editMode}
+                  placeholder={composeBaseDir ? `${composeBaseDir}/my-project` : ""} readOnly={editMode}
                   className={`${inputClass}${editMode ? " bg-slate-100 text-slate-500 cursor-not-allowed" : ""}`} />
               </div>
             </div>

@@ -25,6 +25,9 @@ registerMessageHandler((msg) => {
 registerDisconnectHook(() => { dockerLogsHandlers.clear() })
 
 export const dockerService = {
+  check(): Promise<{ available: boolean }> {
+    return request('docker.check', {})
+  },
   containerLogs(id: string, tail?: string): Promise<{ logs: string }> {
     return request('docker.container_logs', { data: id, tail: tail || '200' })
   },

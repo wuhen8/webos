@@ -26,6 +26,7 @@ interface SettingsState extends SavedFields {
   setFileDefaultApp: (ext: string, appId: string) => void
   removeFileDefaultApp: (ext: string) => void
   resetSettings: () => void
+  refreshReadonlySettings: () => Promise<void>
   loadSettings: () => void
   saveSettings: () => void
 }
@@ -89,6 +90,15 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     }).catch(() => {})
   },
 
+  refreshReadonlySettings: async () => {
+    try {
+      const data = await wsRequest('settings.preferences_get', {})
+      if (typeof data?.dataDir === 'string') {
+        set({ dataDir: data.dataDir })
+      }
+    } catch {}
+  },
+
   loadSettings: () => {
     const state = get()
     if (state._settingsLoaded) return
@@ -125,10 +135,6 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         })
         document.documentElement.style.fontSize = `${initFont}px`
       } catch {}
-      // 从后端获取 dataDir（只读）
-      wsRequest('settings.preferences_get', {}).then((data: any) => {
-        if (data?.dataDir) set({ dataDir: data.dataDir })
-      }).catch(() => {})
       if (_skipAutoSaveTimer) clearTimeout(_skipAutoSaveTimer)
       _skipAutoSaveTimer = setTimeout(() => {
         set({ _skipAutoSave: false })
@@ -155,6 +161,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
             _lastSaved: { dockSize: initDock, wallpaperUrl: initWall, fontSize: initFont, editorTheme: initTheme, fileDefaultApps: initFileDefApps, locale: initLocale },
           })
           document.documentElement.style.fontSize = `${initFont}px`
+          void get().refreshReadonlySettings()
           try {
             localStorage.setItem(LS_KEY, JSON.stringify({ dockSize: initDock, wallpaperUrl: initWall, fontSize: initFont, editorTheme: initTheme, fileDefaultApps: initFileDefApps, locale: initLocale }))
           } catch {}

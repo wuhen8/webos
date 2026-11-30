@@ -1,0 +1,11 @@
+# build output
+/dist/
+/webos
+/webos-native
+*.test
+*.out
+
+# editor and OS noise
+.DS_Store
+.idea/
+.vscode/

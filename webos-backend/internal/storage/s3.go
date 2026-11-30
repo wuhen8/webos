@@ -133,6 +133,90 @@ func (d *S3Driver) List(dirPath string) ([]FileInfo, error) {
 	return files, nil
 }
 
+// ListPaged lists objects in a directory with pagination support using S3 StartAfter.
+func (d *S3Driver) ListPaged(dirPath string, listOpts ListOptions) (*ListResult, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	prefix := d.prefixForDir(dirPath)
+	limit := listOpts.Limit
+	if limit <= 0 {
+		limit = 500
+	} else if limit > 2000 {
+		limit = 2000
+	}
+
+	minioOpts := minio.ListObjectsOptions{
+		Prefix:     prefix,
+		Recursive:  false,
+		StartAfter: listOpts.Cursor,
+		MaxKeys:    limit + 1,
+	}
+
+	var files []FileInfo
+	var lastKey string
+	hasMore := false
+
+	for obj := range d.client.ListObjects(ctx, d.bucket, minioOpts) {
+		if obj.Err != nil {
+			return nil, obj.Err
+		}
+
+		if obj.Key == prefix {
+			continue
+		}
+
+		name := strings.TrimPrefix(obj.Key, prefix)
+		isDir := strings.HasSuffix(name, "/")
+		if isDir {
+			name = strings.TrimSuffix(name, "/")
+		}
+		if name == "" {
+			continue
+		}
+
+		// When we have already reached `limit`, seeing another item proves hasMore = true
+		if len(files) >= limit {
+			hasMore = true
+			cancel()
+			break
+		}
+
+		lastKey = obj.Key
+
+		ext := ""
+		if !isDir {
+			ext = path.Ext(name)
+		}
+
+		filePath := "/" + strings.TrimSuffix(obj.Key, "/")
+		modTime := obj.LastModified
+		if modTime.IsZero() {
+			modTime = time.Now()
+		}
+
+		files = append(files, FileInfo{
+			Name:         name,
+			Path:         filePath,
+			IsDir:        isDir,
+			Size:         obj.Size,
+			Extension:    ext,
+			ModifiedTime: modTime,
+		})
+	}
+
+	nextCursor := ""
+	if hasMore {
+		nextCursor = lastKey
+	}
+
+	return &ListResult{
+		Files:      files,
+		NextCursor: nextCursor,
+		HasMore:    hasMore,
+	}, nil
+}
+
 // WalkAllObjects iterates all objects in the bucket in batches, calling fn for each batch.
 // Used by the indexer to build the search index without loading everything into memory.
 func (d *S3Driver) WalkAllObjects(fn func([]FileInfo) error) error {

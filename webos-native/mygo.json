@@ -1,0 +1,19 @@
+{
+  "name": "WebOS",
+  "slug": "webos",
+  "identifier": "dev.webos.native",
+  "version": "0.1.0",
+  "copyright": "Copyright © 2026 WebOS",
+  "publisher": "WebOS",
+  "license": "MIT",
+  "main": ".",
+  "out": "dist",
+  "macos": {
+    "infoPlist": {
+      "NSAppTransportSecurity": {
+        "NSAllowsArbitraryLoads": true
+      },
+      "NSLocalNetworkUsageDescription": "WebOS connects to your WebOS server on the local network."
+    }
+  }
+}

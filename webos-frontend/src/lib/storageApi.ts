@@ -2,7 +2,7 @@ import request from '@/lib/request'
 import { fsService } from '@/lib/services'
 import { getApiBase } from '@/lib/env'
 import { notify, request as wsRequest } from '@/stores/webSocketStore'
-import type { StorageNodeConfig } from '@/types'
+import type { FileInfo, ListPagedResult, StorageNodeConfig } from '@/types'
 
 // ==================== Storage Node CRUD ====================
 
@@ -73,10 +73,14 @@ async function uploadWithConcurrency<T>(
 
 // ==================== Unified FS API ====================
 
+function listStorageFiles(nodeId: string, path: string): Promise<FileInfo[]>
+function listStorageFiles(nodeId: string, path: string, opts: { limit?: number; cursor?: string }): Promise<ListPagedResult>
+function listStorageFiles(nodeId: string, path: string, opts?: { limit?: number; cursor?: string }): Promise<any> {
+  return fsService.list(nodeId, path, opts as any)
+}
+
 export const fsApi = {
-  list(nodeId: string, path: string) {
-    return fsService.list(nodeId, path)
-  },
+  list: listStorageFiles,
 
   read(nodeId: string, path: string) {
     return fsService.read(nodeId, path)
@@ -111,11 +115,12 @@ export const fsApi = {
   },
 
   // These remain HTTP-based (binary streams not suitable for WebSocket)
-  upload(nodeId: string, path: string, file: File, onProgress?: (loaded: number, total: number) => void) {
+  upload(nodeId: string, path: string, file: File, onProgress?: (loaded: number, total: number) => void, customFileName?: string) {
+    const filename = customFileName || file.name
     if (onProgress) {
       return new Promise<void>((resolve, reject) => {
         const formData = new FormData()
-        formData.append('file', file)
+        formData.append('file', file, filename)
         formData.append('path', path)
         const xhr = new XMLHttpRequest()
         xhr.open('POST', `${getApiBase()}/fs/${nodeId}/upload`)
@@ -128,7 +133,7 @@ export const fsApi = {
       })
     }
     const formData = new FormData()
-    formData.append('file', file)
+    formData.append('file', file, filename)
     formData.append('path', path)
     return request.post(`/fs/${nodeId}/upload`, formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
@@ -190,11 +195,11 @@ export const fsApi = {
   },
 
   // Chunked upload for large files (> 10MB)
-  async uploadChunked(nodeId: string, path: string, file: File, chunkSize = CHUNK_SIZE, onProgress?: (loaded: number, total: number) => void) {
+  async uploadChunked(nodeId: string, path: string, file: File, chunkSize = CHUNK_SIZE, onProgress?: (loaded: number, total: number) => void, customFileName?: string) {
     // 1. Init upload (server checks for resumable session)
     const initResp = await request.post(`/fs/${nodeId}/upload/init`, {
       path,
-      filename: file.name,
+      filename: customFileName || file.name,
       size: file.size,
       chunkSize,
     })

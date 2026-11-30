@@ -50,12 +50,27 @@ type fsReq struct {
 	Path   string `json:"path"`
 }
 
+// fsListReq extends fsReq with pagination options
+type fsListReq struct {
+	fsReq
+	Limit  int    `json:"limit"`
+	Cursor string `json:"cursor"`
+}
+
 func handleFsList(c *WSConn, raw json.RawMessage) {
-	var p fsReq
+	var p fsListReq
 	json.Unmarshal(raw, &p)
 	go func() {
-		files, err := fileSvc.List(p.NodeID, p.Path)
-		c.ReplyResult("fs.list", p.ReqID, files, err)
+		if p.Limit > 0 || p.Cursor != "" {
+			res, err := fileSvc.ListPaged(p.NodeID, p.Path, storage.ListOptions{
+				Limit:  p.Limit,
+				Cursor: p.Cursor,
+			})
+			c.ReplyResult("fs.list", p.ReqID, res, err)
+		} else {
+			files, err := fileSvc.List(p.NodeID, p.Path)
+			c.ReplyResult("fs.list", p.ReqID, files, err)
+		}
 	}()
 }
 

@@ -59,7 +59,10 @@ func RegisterChannels() {
 			}
 			return map[string]interface{}{"available": true, "containers": containers}, nil
 		},
-		OnFirstSubscribe:  func() { dockerSvc.StartStats() },
+		OnFirstSubscribe: func() {
+			dockerSvc.CheckAvailableNow()
+			dockerSvc.StartStats()
+		},
 		OnLastUnsubscribe: func() { dockerSvc.StopStats() },
 	})
 

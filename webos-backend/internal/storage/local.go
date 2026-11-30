@@ -65,6 +65,57 @@ func NewLocalDriver(uploadsDir string) *LocalDriver {
 	return d
 }
 
+func entryToFileInfo(dirPath string, entry os.DirEntry) (FileInfo, bool) {
+	fullPath := filepath.Join(dirPath, entry.Name())
+	isSymlink := false
+	symlinkTarget := ""
+	isDir := entry.IsDir()
+	var size int64
+	var modTime time.Time
+
+	// 优化：仅当 entry 报告为符号链接时才调用 os.Lstat 和 os.Readlink
+	if entry.Type()&os.ModeSymlink != 0 {
+		isSymlink = true
+		if linfo, err := os.Lstat(fullPath); err == nil {
+			symlinkTarget, _ = os.Readlink(fullPath)
+			if targetInfo, err := os.Stat(fullPath); err == nil {
+				isDir = targetInfo.IsDir()
+				size = targetInfo.Size()
+				modTime = targetInfo.ModTime()
+			} else {
+				size = linfo.Size()
+				modTime = linfo.ModTime()
+			}
+		} else {
+			return FileInfo{}, false
+		}
+	} else {
+		// 普通文件/目录直接用 entry.Info()，避免无谓的 lstat 系统调用
+		info, err := entry.Info()
+		if err != nil {
+			return FileInfo{}, false
+		}
+		size = info.Size()
+		modTime = info.ModTime()
+	}
+
+	ext := ""
+	if !isDir {
+		ext = filepath.Ext(entry.Name())
+	}
+
+	return FileInfo{
+		Name:          entry.Name(),
+		Path:          NormalizePath(fullPath),
+		IsDir:         isDir,
+		Size:          size,
+		Extension:     ext,
+		ModifiedTime:  modTime,
+		IsSymlink:     isSymlink,
+		SymlinkTarget: symlinkTarget,
+	}, true
+}
+
 func (d *LocalDriver) List(path string) ([]FileInfo, error) {
 	path = FromClientPath(path)
 	path = ExpandHome(path)
@@ -75,57 +126,66 @@ func (d *LocalDriver) List(path string) ([]FileInfo, error) {
 
 	var files []FileInfo
 	for _, entry := range entries {
-		fullPath := filepath.Join(path, entry.Name())
-		isSymlink := false
-		symlinkTarget := ""
-		isDir := entry.IsDir()
-		var size int64
-		var modTime time.Time
-
-		// 用 Lstat 检测符号链接（不跟随链接）
-		if linfo, err := os.Lstat(fullPath); err == nil {
-			if linfo.Mode()&os.ModeSymlink != 0 {
-				isSymlink = true
-				symlinkTarget, _ = os.Readlink(fullPath)
-				// 跟随链接获取目标的真实属性
-				if targetInfo, err := os.Stat(fullPath); err == nil {
-					isDir = targetInfo.IsDir()
-					size = targetInfo.Size()
-					modTime = targetInfo.ModTime()
-				} else {
-					// 目标不可达（断链），用 lstat 信息兜底
-					size = linfo.Size()
-					modTime = linfo.ModTime()
-				}
-			} else {
-				size = linfo.Size()
-				modTime = linfo.ModTime()
-			}
-		} else {
-			if info, err := entry.Info(); err == nil {
-				size = info.Size()
-				modTime = info.ModTime()
-			} else {
-				continue
-			}
+		if fi, ok := entryToFileInfo(path, entry); ok {
+			files = append(files, fi)
 		}
-
-		ext := ""
-		if !isDir {
-			ext = filepath.Ext(entry.Name())
-		}
-		files = append(files, FileInfo{
-			Name:          entry.Name(),
-			Path:          NormalizePath(fullPath),
-			IsDir:         isDir,
-			Size:          size,
-			Extension:     ext,
-			ModifiedTime:  modTime,
-			IsSymlink:     isSymlink,
-			SymlinkTarget: symlinkTarget,
-		})
 	}
 	return files, nil
+}
+
+// ListPaged lists files in a local directory with pagination support.
+func (d *LocalDriver) ListPaged(path string, listOpts ListOptions) (*ListResult, error) {
+	path = FromClientPath(path)
+	path = ExpandHome(path)
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return nil, err
+	}
+
+	limit := listOpts.Limit
+	if limit <= 0 {
+		limit = 500
+	} else if limit > 2000 {
+		limit = 2000
+	}
+
+	startIndex := 0
+	if listOpts.Cursor != "" {
+		// entries 已经由 os.ReadDir 按名称排序，使用二分查找找到 cursor 之后的位置
+		idx := sort.Search(len(entries), func(i int) bool {
+			return entries[i].Name() > listOpts.Cursor
+		})
+		startIndex = idx
+	}
+
+	var files []FileInfo
+	var lastKey string
+	hasMore := false
+
+	for i := startIndex; i < len(entries); i++ {
+		if len(files) >= limit {
+			hasMore = true
+			break
+		}
+		fi, ok := entryToFileInfo(path, entries[i])
+		if !ok {
+			continue
+		}
+		files = append(files, fi)
+		lastKey = entries[i].Name()
+	}
+
+	nextCursor := ""
+	if hasMore {
+		nextCursor = lastKey
+	}
+
+	return &ListResult{
+		Files:      files,
+		NextCursor: nextCursor,
+		HasMore:    hasMore,
+		Total:      len(entries),
+	}, nil
 }
 
 func (d *LocalDriver) Read(path string) ([]byte, error) {

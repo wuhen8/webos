@@ -22,19 +22,9 @@ import (
 var (
 	rateMu        sync.Mutex
 	providerRates = make(map[string]*providerRate)
-
-	// notifyRateLimit is a global callback for broadcasting rate limit notifications.
-	// Set during AI initialization. Nil means no notification.
-	notifyRateLimit func(level, title, message string)
 )
 
 const defaultRPM = 10
-
-// SetNotifyRateLimitCallback sets the global callback for rate limit notifications.
-// Call this during AI initialization to enable frontend notifications on 429.
-func SetNotifyRateLimitCallback(fn func(level, title, message string)) {
-	notifyRateLimit = fn
-}
 
 type providerRate struct {
 	lastCall time.Time
@@ -178,12 +168,6 @@ func doAPIRequest(ctx context.Context, cfg AIConfig, ar apiRequest) (*http.Respo
 			errBody, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
 			log.Printf("[ai] 触发速率限制 429 (第%d次): %s, %s后重试", attempt, string(errBody), wait)
-
-			// Notify frontend on each 429 attempt
-			if notifyRateLimit != nil {
-				msg := fmt.Sprintf("触发速率限制 (第%d/%d次)，%v 后重试...", attempt, maxRetryCount, wait)
-				notifyRateLimit("warning", "API 限速中", msg)
-			}
 
 			select {
 			case <-time.After(wait):
