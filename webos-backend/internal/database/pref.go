@@ -29,3 +29,24 @@ func SetPreference(key, value string) error {
 	)
 	return err
 }
+
+// LoadPreferenceJSON reads a preference key and decodes its JSON payload into dst.
+// Handles both double-encoded JSON strings (written by SetPreference/SavePreferences)
+// and raw JSON objects/arrays. Returns (false, nil) if the key is missing or empty.
+func LoadPreferenceJSON(key string, dst interface{}) (bool, error) {
+	val, err := GetPreference(key)
+	if err != nil {
+		return false, err
+	}
+	if val == "" {
+		return false, nil
+	}
+	var raw string
+	if json.Unmarshal([]byte(val), &raw) != nil {
+		raw = val
+	}
+	if err := json.Unmarshal([]byte(raw), dst); err != nil {
+		return true, err
+	}
+	return true, nil
+}

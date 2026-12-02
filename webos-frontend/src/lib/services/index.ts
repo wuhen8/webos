@@ -1,4 +1,4 @@
-export { fsService } from './fsService'
+export { fsService, type FsReadOptions, type FsReadResult, type FsWriteOptions } from './fsService'
 export { terminalService } from './terminalService'
 export { dockerService } from './dockerService'
 export { taskService } from './taskService'

@@ -55,6 +55,39 @@ func toFcID(id string) string {
 	return "fc_" + id
 }
 
+type responsesContentPart struct {
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	ImageURL string `json:"image_url,omitempty"`
+}
+
+func convertUserContentForResponses(content interface{}) interface{} {
+	switch v := content.(type) {
+	case string:
+		return v
+	case []ContentPart:
+		var parts []responsesContentPart
+		for _, p := range v {
+			switch p.Type {
+			case "text":
+				if p.Text != "" {
+					parts = append(parts, responsesContentPart{Type: "input_text", Text: p.Text})
+				}
+			case "image_url":
+				if p.ImageURL != nil && p.ImageURL.URL != "" {
+					parts = append(parts, responsesContentPart{Type: "input_image", ImageURL: p.ImageURL.URL})
+				}
+			}
+		}
+		if len(parts) == 0 {
+			return ""
+		}
+		return parts
+	default:
+		return extractTextContent(content)
+	}
+}
+
 // convertMessagesForResponses converts internal ChatMessages to Responses API input format.
 // Returns the system instructions string and the input array.
 func convertMessagesForResponses(messages []ChatMessage) (string, []responsesInput) {
@@ -69,13 +102,15 @@ func convertMessagesForResponses(messages []ChatMessage) (string, []responsesInp
 			}
 
 		case "user":
-			text := extractTextContent(msg.Content)
-			if text != "" {
-				input = append(input, responsesInput{
-					Type:    "message",
-					Role:    "user",
-					Content: text,
-				})
+			converted := convertUserContentForResponses(msg.Content)
+			if hasNonEmptyContent(converted) {
+				if parts, ok := converted.([]responsesContentPart); !ok || len(parts) > 0 {
+					input = append(input, responsesInput{
+						Type:    "message",
+						Role:    "user",
+						Content: converted,
+					})
+				}
 			}
 
 		case "assistant":
@@ -169,36 +204,26 @@ func chatStreamResponses(ctx context.Context, cfg AIConfig, messages []ChatMessa
 
 	// Context cancellation watcher: close response body when context is cancelled.
 	// This unblocks scanner.Scan() which may be stuck in Read().
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			resp.Body.Close()
-		case <-done:
-		}
-	}()
-	defer func() {
-		close(done)
-		resp.Body.Close()
-	}()
+	defer watchContextCancel(ctx, resp.Body)()
 
 	// Parse Responses API SSE stream
 	// Track function calls by item ID
 	type funcCallInfo struct {
-		callID  string
-		name    string
+		callID   string
+		name     string
 		argsJSON strings.Builder
 	}
 	funcCalls := make(map[string]*funcCallInfo) // keyed by item_id
-	var funcCallOrder []string                   // preserve order
+	var funcCallOrder []string                  // preserve order
 	var isToolUse bool
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
 	var eventType string
+	streamDone := false
 
-	for scanner.Scan() {
+	for !streamDone && scanner.Scan() {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -206,15 +231,15 @@ func chatStreamResponses(ctx context.Context, cfg AIConfig, messages []ChatMessa
 		line := scanner.Text()
 
 		// SSE event type line
-		if strings.HasPrefix(line, "event: ") {
-			eventType = strings.TrimPrefix(line, "event: ")
+		if ev, ok := parseSSEField(line, "event:"); ok {
+			eventType = ev
 			continue
 		}
 
-		if !strings.HasPrefix(line, "data: ") {
+		data, ok := parseSSEField(line, "data:")
+		if !ok {
 			continue
 		}
-		data := strings.TrimPrefix(line, "data: ")
 
 		switch eventType {
 		case "response.output_item.added":
@@ -291,26 +316,38 @@ func chatStreamResponses(ctx context.Context, cfg AIConfig, messages []ChatMessa
 			// Function call arguments complete — no action needed
 
 		case "response.output_item.done":
-			// An output item is complete
+			// An output item is complete — fallback arguments if deltas were not emitted
 			var ev struct {
 				Item struct {
-					Type string `json:"type"`
+					ID        string `json:"id"`
+					Type      string `json:"type"`
+					Arguments string `json:"arguments,omitempty"`
 				} `json:"item"`
 			}
 			if err := json.Unmarshal([]byte(data), &ev); err != nil {
 				continue
 			}
+			if ev.Item.Type == "function_call" && ev.Item.Arguments != "" {
+				if fc, ok := funcCalls[ev.Item.ID]; ok && fc.argsJSON.Len() == 0 {
+					fc.argsJSON.WriteString(ev.Item.Arguments)
+				}
+			}
 
 		case "response.completed", "response.done":
-			// Stream complete — check if response was truncated or incomplete
+			// Stream complete — check status and extract usage if present
 			var ev struct {
 				Response struct {
 					Status            string `json:"status"`
 					IncompleteDetails *struct {
 						Reason string `json:"reason"`
 					} `json:"incomplete_details"`
+					Usage *struct {
+						InputTokens  int `json:"input_tokens"`
+						OutputTokens int `json:"output_tokens"`
+					} `json:"usage"`
 				} `json:"response"`
 			}
+			var usagePtr *StreamUsage
 			if err := json.Unmarshal([]byte(data), &ev); err == nil {
 				if ev.Response.Status == "incomplete" {
 					reason := "unknown"
@@ -319,11 +356,18 @@ func chatStreamResponses(ctx context.Context, cfg AIConfig, messages []ChatMessa
 					}
 					log.Printf("[ai][responses] response incomplete, reason: %s", reason)
 				}
+				if ev.Response.Usage != nil && (ev.Response.Usage.InputTokens > 0 || ev.Response.Usage.OutputTokens > 0) {
+					usagePtr = &StreamUsage{
+						InputTokens:  ev.Response.Usage.InputTokens,
+						OutputTokens: ev.Response.Usage.OutputTokens,
+					}
+				}
 			}
 			if len(funcCalls) > 0 {
 				isToolUse = true
 			}
-			cb(StreamDelta{Done: true, ToolUse: isToolUse})
+			cb(StreamDelta{Done: true, ToolUse: isToolUse, Usage: usagePtr})
+			streamDone = true
 
 		case "error":
 			var ev struct {

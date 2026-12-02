@@ -1,4 +1,4 @@
-import { notify, registerMessageHandler } from '@/stores/webSocketStore'
+import { request, registerMessageHandler } from '@/stores/webSocketStore'
 
 // ── Types ──
 
@@ -120,11 +120,25 @@ registerMessageHandler((msg: any) => {
 
 // ── API ──
 
-export function chatSend(conversationId: string, messageContent: string, draftConfig?: { providerId: string; model: string } | null) {
-  notify('chat.send', {
+export interface EnqueueResult {
+  accepted: boolean
+  reason?: string
+  conversationId?: string
+}
+
+export async function chatSend(
+  conversationId: string,
+  messageContent: string,
+  draftConfig?: { providerId: string; model: string } | null
+): Promise<EnqueueResult> {
+  return request('chat.send', {
     conversationId,
     messageContent,
     providerId: draftConfig?.providerId || '',
     model: draftConfig?.model || '',
   })
+}
+
+export async function chatStop(conversationId: string) {
+  return request('chat.stop', { conversationId })
 }

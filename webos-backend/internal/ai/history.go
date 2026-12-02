@@ -19,21 +19,21 @@ func NewHistoryManager() *HistoryManager {
 	return &HistoryManager{}
 }
 
-func decodeStoredToolMessage(content string) string {
+func decodeStoredToolMessage(content string) (string, bool) {
 	var stored map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(content), &stored); err != nil {
-		return content
+		return content, false
 	}
 	if _, ok := stored["content"]; !ok {
 		if _, ok := stored["is_error"]; !ok {
-			return content
+			return content, false
 		}
 	}
 	var payload storedToolMessage
 	if err := json.Unmarshal([]byte(content), &payload); err != nil {
-		return content
+		return content, false
 	}
-	return payload.Content
+	return payload.Content, payload.IsError
 }
 
 func encodeStoredToolMessage(content string, isError bool) string {
@@ -54,12 +54,14 @@ func (h *HistoryManager) LoadMessages(convID string) ([]ChatMessage, error) {
 	var msgs []ChatMessage
 	for _, r := range rows {
 		content := r.Content
+		isErr := false
 		if r.Role == "tool" {
-			content = decodeStoredToolMessage(content)
+			content, isErr = decodeStoredToolMessage(content)
 		}
 		msg := ChatMessage{
 			Role:    r.Role,
 			Content: content,
+			IsError: isErr,
 		}
 		if r.ToolCalls.Valid && r.ToolCalls.String != "" {
 			var calls []ToolCall

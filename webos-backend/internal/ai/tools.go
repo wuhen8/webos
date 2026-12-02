@@ -21,9 +21,10 @@ import (
 	"webos-backend/internal/storage"
 )
 
-// Context keys for passing sink and toolCallID to tool executors.
+// Context keys for passing sink, toolCallID, and clientID to tool executors.
 type sinkContextKey struct{}
 type toolCallIDContextKey struct{}
+type clientIDContextKey struct{}
 
 // activateSkillToolDef is the tool definition for on-demand skill activation.
 var activateSkillToolDef = ToolDef{
@@ -163,7 +164,7 @@ func (r *ToolRegistry) Defs() []ToolDef {
 func (r *ToolRegistry) Execute(ctx context.Context, convID, name string, args json.RawMessage) (string, error) {
 	fn, ok := r.executors[name]
 	if !ok {
-		return "", nil
+		return "", fmt.Errorf("未知工具: %s", name)
 	}
 	if !json.Valid(args) {
 		return fmt.Sprintf("工具参数 JSON 不完整，无法执行 %s", name), nil
@@ -275,6 +276,44 @@ func (r *ToolRegistry) registerShell() {
 	})
 }
 
+// streamPipeLines drains r and pushes lines (or bounded chunks for very long lines)
+// to onOutput without failing when a single line exceeds 256KB.
+func streamPipeLines(r io.Reader, stream string, onOutput func(stream, data string)) {
+	br := bufio.NewReaderSize(r, 64*1024)
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 {
+			if runtime.GOOS == "windows" {
+				onOutput(stream, service.DecodeWindowsOutput(line))
+			} else {
+				onOutput(stream, string(line))
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func buildExecResult(stdout, stderr *bytes.Buffer, exitCode int) *ExecResult {
+	var outStr, errStr string
+	if runtime.GOOS == "windows" {
+		outStr = service.DecodeWindowsOutput(stdout.Bytes())
+		errStr = service.DecodeWindowsOutput(stderr.Bytes())
+	} else {
+		outStr = stdout.String()
+		errStr = stderr.String()
+	}
+	const maxLen = 50000
+	if len(outStr) > maxLen {
+		outStr = outStr[:maxLen] + "\n... (输出已截断)"
+	}
+	if len(errStr) > maxLen {
+		errStr = errStr[:maxLen] + "\n... (输出已截断)"
+	}
+	return &ExecResult{Stdout: outStr, Stderr: errStr, ExitCode: exitCode}
+}
+
 // hostShell executes a command directly on the host machine.
 func hostShell(parent context.Context, command string, timeout int, onOutput func(stream, data string)) (*ExecResult, error) {
 	ctx, cancel := context.WithTimeout(parent, time.Duration(timeout)*time.Second)
@@ -309,29 +348,11 @@ func hostShell(parent context.Context, command string, timeout int, onOutput fun
 		scanWg.Add(2)
 		go func() {
 			defer scanWg.Done()
-			scanner := bufio.NewScanner(stdoutPR)
-			scanner.Buffer(make([]byte, 64*1024), 256*1024)
-			for scanner.Scan() {
-				line := scanner.Bytes()
-				if runtime.GOOS == "windows" {
-					onOutput("stdout", service.DecodeWindowsOutput(append([]byte(nil), line...))+"\n")
-				} else {
-					onOutput("stdout", scanner.Text()+"\n")
-				}
-			}
+			streamPipeLines(stdoutPR, "stdout", onOutput)
 		}()
 		go func() {
 			defer scanWg.Done()
-			scanner := bufio.NewScanner(stderrPR)
-			scanner.Buffer(make([]byte, 64*1024), 256*1024)
-			for scanner.Scan() {
-				line := scanner.Bytes()
-				if runtime.GOOS == "windows" {
-					onOutput("stderr", service.DecodeWindowsOutput(append([]byte(nil), line...))+"\n")
-				} else {
-					onOutput("stderr", scanner.Text()+"\n")
-				}
-			}
+			streamPipeLines(stderrPR, "stderr", onOutput)
 		}()
 
 		// Context cancellation watcher: close pipes and kill process when context is cancelled.
@@ -378,22 +399,7 @@ func hostShell(parent context.Context, command string, timeout int, onOutput fun
 				}
 			}
 
-			var outStr, errStr string
-			if runtime.GOOS == "windows" {
-				outStr = service.DecodeWindowsOutput(stdout.Bytes())
-				errStr = service.DecodeWindowsOutput(stderr.Bytes())
-			} else {
-				outStr = stdout.String()
-				errStr = stderr.String()
-			}
-			const maxLen = 50000
-			if len(outStr) > maxLen {
-				outStr = outStr[:maxLen] + "\n... (输出已截断)"
-			}
-			if len(errStr) > maxLen {
-				errStr = errStr[:maxLen] + "\n... (输出已截断)"
-			}
-			return &ExecResult{Stdout: outStr, Stderr: errStr, ExitCode: exitCode}, nil
+			return buildExecResult(&stdout, &stderr, exitCode), nil
 
 		case <-ctx.Done():
 			select {
@@ -429,28 +435,7 @@ func hostShell(parent context.Context, command string, timeout int, onOutput fun
 		}
 	}
 
-	var outStr, errStr string
-	if runtime.GOOS == "windows" {
-		outStr = service.DecodeWindowsOutput(stdout.Bytes())
-		errStr = service.DecodeWindowsOutput(stderr.Bytes())
-	} else {
-		outStr = stdout.String()
-		errStr = stderr.String()
-	}
-
-	const maxLen = 50000
-	if len(outStr) > maxLen {
-		outStr = outStr[:maxLen] + "\n... (输出已截断)"
-	}
-	if len(errStr) > maxLen {
-		errStr = errStr[:maxLen] + "\n... (输出已截断)"
-	}
-
-	return &ExecResult{
-		Stdout:   outStr,
-		Stderr:   errStr,
-		ExitCode: exitCode,
-	}, nil
+	return buildExecResult(&stdout, &stderr, exitCode), nil
 }
 
 func (r *ToolRegistry) registerDownloadToSandbox() {
@@ -480,7 +465,7 @@ func (r *ToolRegistry) registerDownloadToSandbox() {
 			},
 		},
 		"required": []string{"node_id", "container_path"},
-	}, func(_ context.Context, convID string, args json.RawMessage) (string, error) {
+	}, func(ctx context.Context, convID string, args json.RawMessage) (string, error) {
 		var p struct {
 			NodeID        string   `json:"node_id"`
 			SrcPath       string   `json:"src_path"`
@@ -499,7 +484,8 @@ func (r *ToolRegistry) registerDownloadToSandbox() {
 			return fmt.Sprintf("存储节点 %s 不存在: %v", p.NodeID, err), nil
 		}
 
-		ctx := context.Background()
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
 
 		// Collect all source paths
 		var paths []string
@@ -573,6 +559,9 @@ func (r *ToolRegistry) downloadDirToSandbox(ctx context.Context, driver storage.
 
 	count := 0
 	for _, f := range files {
+		if ctx.Err() != nil {
+			return count, ctx.Err()
+		}
 		srcPath := filepath.Join(srcDir, f.Name)
 		containerPath := filepath.Join(containerBase, relDir, f.Name)
 
@@ -623,7 +612,7 @@ func (r *ToolRegistry) registerUploadFromSandbox() {
 			},
 		},
 		"required": []string{"node_id", "dst_path"},
-	}, func(_ context.Context, convID string, args json.RawMessage) (string, error) {
+	}, func(ctx context.Context, convID string, args json.RawMessage) (string, error) {
 		var p struct {
 			ContainerPath  string   `json:"container_path"`
 			ContainerPaths []string `json:"container_paths"`
@@ -643,7 +632,8 @@ func (r *ToolRegistry) registerUploadFromSandbox() {
 		}
 		p.DstPath = resolveFilePath(p.DstPath)
 
-		ctx := context.Background()
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
 
 		// Collect all container paths
 		var paths []string
@@ -710,6 +700,9 @@ func (r *ToolRegistry) uploadDirFromSandbox(ctx context.Context, driver storage.
 
 	count := 0
 	for _, name := range output {
+		if ctx.Err() != nil {
+			return count, ctx.Err()
+		}
 		if name == "" {
 			continue
 		}
@@ -1718,8 +1711,9 @@ func (r *ToolRegistry) registerSystemManage() {
 			return "", err
 		}
 
+		clientID, _ := ctx.Value(clientIDContextKey{}).(string)
 		ce := service.GetCommandExecutor()
-		result := ce.ExecuteCommand(convID, p.Command, p.Args)
+		result := ce.ExecuteCommandForClient(convID, p.Command, p.Args, clientID)
 
 		// Handle side effects
 		if result.ClearHistory || result.StopChat || result.SwitchModel != "" {
@@ -1766,7 +1760,7 @@ func (r *ToolRegistry) registerStringSearch() {
 			},
 		},
 		"required": []string{"pattern", "path"},
-	}, func(_ context.Context, convID string, args json.RawMessage) (string, error) {
+	}, func(ctx context.Context, convID string, args json.RawMessage) (string, error) {
 		var p struct {
 			Pattern      string `json:"pattern"`
 			Path         string `json:"path"`
@@ -1817,8 +1811,21 @@ func (r *ToolRegistry) registerStringSearch() {
 		const maxFileSize = 50 * 1024 * 1024 // 50MB
 		const maxDepth = 20
 
+		ignoredDirs := map[string]bool{
+			".git":         true,
+			"node_modules": true,
+			".next":        true,
+			"dist":         true,
+			"build":        true,
+			"target":       true,
+			"__pycache__":  true,
+		}
+
 		// searchFile searches a single file and appends matches to results.
 		searchFile := func(filePath string) bool {
+			if ctx.Err() != nil {
+				return false
+			}
 			info, err := r.fileSvc.StatBasic(nodeID, filePath)
 			if err != nil {
 				return true
@@ -1891,16 +1898,22 @@ func (r *ToolRegistry) registerStringSearch() {
 		// walkDir recursively walks a directory up to maxDepth.
 		var walkDir func(dir string, depth int) bool
 		walkDir = func(dir string, depth int) bool {
-			if depth > maxDepth {
-				return true
+			if depth > maxDepth || ctx.Err() != nil {
+				return false
 			}
 			files, err := r.fileSvc.List(nodeID, dir)
 			if err != nil {
 				return true
 			}
 			for _, f := range files {
+				if ctx.Err() != nil {
+					return false
+				}
 				fullPath := filepath.Join(dir, f.Name)
 				if f.IsDir {
+					if ignoredDirs[f.Name] {
+						continue
+					}
 					if !walkDir(fullPath, depth+1) {
 						return false
 					}
@@ -1930,6 +1943,10 @@ func (r *ToolRegistry) registerStringSearch() {
 			walkDir(searchPath, 0)
 		} else {
 			searchFile(searchPath)
+		}
+
+		if ctx.Err() != nil {
+			return "搜索已取消", nil
 		}
 
 		if len(results) == 0 {

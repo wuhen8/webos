@@ -12,18 +12,25 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
 	"webos-backend/internal/config"
 	"webos-backend/internal/database"
-	"webos-backend/internal/wasm"
 )
 
 // ==================== Catalog cache ====================
 
 const AppStoreBaseURL = "https://webos.686860.xyz"
+
+func appStoreBaseURL() string {
+	if u := strings.TrimRight(strings.TrimSpace(os.Getenv("WEBOS_APPSTORE_URL")), "/"); u != "" {
+		return u
+	}
+	return AppStoreBaseURL
+}
 
 var (
 	catalogCache       []map[string]interface{}
@@ -56,7 +63,7 @@ func FetchCatalog() ([]map[string]interface{}, error) {
 		return catalogCache, nil
 	}
 
-	url := AppStoreBaseURL + "/catalog.json"
+	url := appStoreBaseURL() + "/catalog.json"
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Get(url)
 	if err != nil {
@@ -321,12 +328,17 @@ type AppManifest struct {
 	AccessMode       string `json:"accessMode,omitempty"`       // "webview"
 	AccessUrl        string `json:"accessUrl,omitempty"`        // port or URL
 	ComposeTemplate  string `json:"composeTemplate,omitempty"`
-	// sideload-specific
-	WasmModule       string                   `json:"wasmModule,omitempty"`
+	// sideload / external binary fields
+	Exec             string                   `json:"exec,omitempty"`
+	Binaries         map[string]string        `json:"binaries,omitempty"`
+	Args             []string                 `json:"args,omitempty"`
+	Env              map[string]string        `json:"env,omitempty"`
+	WorkingDir       string                   `json:"workingDir,omitempty"`
+	RestartPolicy    string                   `json:"restartPolicy,omitempty"`
+	RestartSec       int                      `json:"restartSec,omitempty"`
 	Background       bool                     `json:"background,omitempty"`
-	PollInterval     int                      `json:"pollInterval,omitempty"`
 	Permissions      []string                 `json:"permissions,omitempty"`
-	FileAssociations []WebAppFileAssociation   `json:"fileAssociations,omitempty"`
+	FileAssociations []WebAppFileAssociation  `json:"fileAssociations,omitempty"`
 	DefaultSize      *struct {
 		Width  int `json:"width"`
 		Height int `json:"height"`
@@ -452,30 +464,29 @@ func UpdateApp(ctx context.Context, appID string, reporter *ProgressReporter) er
 			}
 		}
 
-	case "sideload":
+	case "sideload", "binary":
 		reporter.Report(0.1, 0, 0, 0, 0, "正在更新应用...")
-		// Stop wasm if running
-		if app.Manifest.WasmModule != "" {
-			wasm.GetRuntime().StopProc(appID)
+		wasRunning := false
+		if st, err := GetProcManager().Status(appID); err == nil && (st.State == ProcRunning || st.State == ProcStarting || st.State == ProcRestarting) {
+			wasRunning = true
+			_ = GetProcManager().Stop(appID)
 		}
 		if err := InstallWebAppFromCatalog(ctx, appID, catalogApp, reporter); err != nil {
 			return err
 		}
 		// Refresh manifest from disk
 		reconcileSideloadApp(appID)
-		// Restart wasm if needed
-		diskM, _ := loadDiskManifest(appID)
-		if diskM != nil && diskM.WasmModule != "" {
-			if err := wasm.GetRuntime().StartProc(appID); err != nil {
-				log.Printf("[WASM] restart %s after update failed: %v", appID, err)
+		if diskM, err := loadDiskManifest(appID); err == nil && HasExecutable(diskM.Exec, diskM.Binaries) && (wasRunning || app.Autostart) {
+			if err := GetProcManager().Start(appID); err != nil {
+				return fmt.Errorf("重启外部程序失败: %w", err)
 			}
 		}
 	}
 
 	// Update manifest from catalog
 	newManifest := buildManifestFromCatalog(catalogApp)
-	// For sideload, disk manifest was already reconciled above, just update version
-	if app.AppType == "sideload" {
+	// For sideload/binary, disk manifest was already reconciled above
+	if app.AppType == "sideload" || app.AppType == "binary" {
 		if a, err := GetAppStatus(appID); err == nil {
 			newManifest = a.Manifest
 		}
@@ -511,7 +522,17 @@ func UpdateAppConfig(appID string, newConfig map[string]interface{}) error {
 	}
 	_, err = db.Exec("UPDATE installed_apps SET config = ?, updated_at = ? WHERE id = ?",
 		string(configJSON), time.Now().UnixMilli(), appID)
-	return err
+	if err != nil {
+		return err
+	}
+	if app, err := GetAppStatus(appID); err == nil && HasExecutable(app.Manifest.Exec, app.Manifest.Binaries) {
+		if st, stErr := GetProcManager().Status(appID); stErr == nil && (st.State == ProcRunning || st.State == ProcStarting || st.State == ProcRestarting) {
+			if restartErr := GetProcManager().Restart(appID); restartErr != nil {
+				return fmt.Errorf("配置已保存，但重启服务失败: %w", restartErr)
+			}
+		}
+	}
+	return nil
 }
 
 // InsertInstalledApp inserts a new app record.
@@ -760,23 +781,20 @@ func InstallApp(ctx context.Context, appID string, userConfig map[string]interfa
 		return InstallDockerApp(ctx, appID, catalogApp, userConfig, reporter)
 	case "shell":
 		return InstallShellApp(ctx, appID, catalogApp, userConfig, reporter)
-	case "sideload":
+	case "sideload", "binary":
 		if err := InstallWebAppFromCatalog(ctx, appID, catalogApp, reporter); err != nil {
 			return err
 		}
 		// After install, refresh manifest from disk manifest.json
 		reconcileSideloadApp(appID)
-		// Start wasm process if it has a wasm module
-		diskManifest, _ := loadDiskManifest(appID)
-		if diskManifest != nil && diskManifest.WasmModule != "" {
-			log.Printf("[WASM] install done, starting proc: %s", appID)
-			if err := wasm.GetRuntime().StartProc(appID); err != nil {
-				log.Printf("[WASM] auto-start %s failed: %v", appID, err)
-				UpdateAppStatus(appID, "error")
-				return fmt.Errorf("启动 wasm 进程失败: %w", err)
-			}
-			// Enable autostart so the wasm process restarts on reboot
+		// Preserve DB appType ("binary" or "sideload")
+		database.DB().Exec("UPDATE installed_apps SET app_type = ? WHERE id = ?", dbAppType, appID)
+		if diskM, err := loadDiskManifest(appID); err == nil && HasExecutable(diskM.Exec, diskM.Binaries) {
 			SetAppAutostart(appID, true)
+			if err := GetProcManager().Start(appID); err != nil {
+				UpdateAppStatus(appID, "error")
+				return fmt.Errorf("启动外部程序失败: %w", err)
+			}
 		}
 		return nil
 	default:
@@ -796,7 +814,24 @@ func buildManifestFromCatalog(catalogApp map[string]interface{}) AppManifest {
 	if v, ok := catalogApp["accessMode"].(string); ok { m.AccessMode = v }
 	if v, ok := catalogApp["composeTemplate"].(string); ok { m.ComposeTemplate = v }
 	if v, ok := catalogApp["background"].(bool); ok { m.Background = v }
-	if v, ok := catalogApp["pollInterval"].(float64); ok { m.PollInterval = int(v) }
+	if v, ok := catalogApp["exec"].(string); ok { m.Exec = v }
+	if v, ok := catalogApp["restartPolicy"].(string); ok { m.RestartPolicy = v }
+	if v, ok := catalogApp["restartSec"].(float64); ok { m.RestartSec = int(v) }
+	if v, ok := catalogApp["binaries"]; ok && v != nil {
+		if b, err := json.Marshal(v); err == nil {
+			json.Unmarshal(b, &m.Binaries)
+		}
+	}
+	if v, ok := catalogApp["args"]; ok && v != nil {
+		if b, err := json.Marshal(v); err == nil {
+			json.Unmarshal(b, &m.Args)
+		}
+	}
+	if v, ok := catalogApp["env"]; ok && v != nil {
+		if b, err := json.Marshal(v); err == nil {
+			json.Unmarshal(b, &m.Env)
+		}
+	}
 	if v, ok := catalogApp["configSchema"]; ok && v != nil {
 		if b, err := json.Marshal(v); err == nil {
 			json.Unmarshal(b, &m.ConfigSchema)
@@ -839,9 +874,14 @@ func reconcileSideloadApp(appID string) {
 	if diskM.Description != "" { m.Description = diskM.Description }
 	if diskM.Icon != "" { m.Icon = diskM.Icon }
 	if diskM.Version != "" { m.Version = diskM.Version }
-	m.WasmModule = diskM.WasmModule
+	m.Exec = diskM.Exec
+	m.Binaries = diskM.Binaries
+	m.Args = diskM.Args
+	m.Env = diskM.Env
+	m.WorkingDir = diskM.WorkingDir
+	m.RestartPolicy = diskM.RestartPolicy
+	m.RestartSec = diskM.RestartSec
 	m.Background = diskM.Background
-	m.PollInterval = diskM.PollInterval
 	m.Permissions = diskM.Permissions
 	if len(diskM.FileAssociations) > 0 {
 		m.FileAssociations = diskM.FileAssociations
@@ -888,11 +928,9 @@ func UninstallApp(ctx context.Context, appID string) error {
 			}
 		}
 
-	case "sideload":
-		// Stop and remove wasm process so it no longer appears in task manager
-		if app.Manifest.WasmModule != "" {
-			wasm.GetRuntime().RemoveProc(appID)
-		}
+	case "sideload", "binary":
+		GetProcManager().Remove(appID)
+		_ = database.DeleteAppAPIToken(appID)
 		UninstallWebApp(appID)
 		return nil
 	}
@@ -901,7 +939,7 @@ func UninstallApp(ctx context.Context, appID string) error {
 	return nil
 }
 
-// ==================== Start / Stop ====================
+// ==================== Start / Stop / Restart ====================
 
 func StartApp(appID string) error {
 	app, err := GetAppStatus(appID)
@@ -920,17 +958,17 @@ func StartApp(appID string) error {
 		}
 	case "shell":
 		return fmt.Errorf("Shell 应用不支持启停控制")
-	case "sideload":
-		if app.Manifest.WasmModule != "" {
-			if err := wasm.GetRuntime().StartProc(appID); err != nil {
-				return fmt.Errorf("启动 wasm 进程失败: %w", err)
+	case "sideload", "binary":
+		if HasExecutable(app.Manifest.Exec, app.Manifest.Binaries) {
+			if err := GetProcManager().Start(appID); err != nil {
+				return err
 			}
+			return nil
 		}
 		// Static-only sideload apps are always available
 	}
 
 	UpdateAppStatus(appID, "running")
-	SetAppAutostart(appID, true)
 	return nil
 }
 
@@ -951,16 +989,44 @@ func StopApp(appID string) error {
 		}
 	case "shell":
 		return fmt.Errorf("Shell 应用不支持启停控制")
-	case "sideload":
-		if app.Manifest.WasmModule != "" {
-			wasm.GetRuntime().StopProc(appID)
+	case "sideload", "binary":
+		if HasExecutable(app.Manifest.Exec, app.Manifest.Binaries) {
+			return GetProcManager().Stop(appID)
 		}
 		// Static-only sideload apps are always available
 	}
 
 	UpdateAppStatus(appID, "stopped")
-	SetAppAutostart(appID, false)
 	return nil
+}
+
+func RestartApp(appID string) error {
+	app, err := GetAppStatus(appID)
+	if err != nil {
+		return err
+	}
+
+	switch app.AppType {
+	case "docker":
+		projectDir := app.InstallDir
+		if projectDir == "" {
+			projectDir = filepath.Join(GetAppsBaseDir(), appID)
+		}
+		if _, err := GetDockerService().ComposeAction(projectDir, "restart"); err != nil {
+			return fmt.Errorf("重启失败: %w", err)
+		}
+		UpdateAppStatus(appID, "running")
+		return nil
+	case "shell":
+		return fmt.Errorf("Shell 应用不支持启停控制")
+	case "sideload", "binary":
+		if HasExecutable(app.Manifest.Exec, app.Manifest.Binaries) {
+			return GetProcManager().Restart(appID)
+		}
+		return nil
+	default:
+		return fmt.Errorf("不支持的应用类型: %s", app.AppType)
+	}
 }
 
 // UpdateAppStatus updates just the status field.
@@ -969,16 +1035,14 @@ func UpdateAppStatus(appID, status string) {
 		status, time.Now().UnixMilli(), appID)
 }
 
-// SetAppAutostart sets the autostart flag for an installed app.
+// SetAppAutostart sets the autostart flag for an installed app (without altering running state).
 func SetAppAutostart(appID string, enabled bool) error {
 	val := 0
-	status := "stopped"
 	if enabled {
 		val = 1
-		status = "running"
 	}
-	_, err := database.DB().Exec("UPDATE installed_apps SET autostart = ?, status = ?, updated_at = ? WHERE id = ?",
-		val, status, time.Now().UnixMilli(), appID)
+	_, err := database.DB().Exec("UPDATE installed_apps SET autostart = ?, updated_at = ? WHERE id = ?",
+		val, time.Now().UnixMilli(), appID)
 	return err
 }
 
@@ -1040,9 +1104,14 @@ type WebAppManifest struct {
 	} `json:"defaultSize"`
 	Styles           []string                   `json:"styles,omitempty"`
 	FileAssociations []WebAppFileAssociation `json:"fileAssociations,omitempty"`
-	WasmModule       string                     `json:"wasmModule,omitempty"`
+	Exec             string                     `json:"exec,omitempty"`
+	Binaries         map[string]string          `json:"binaries,omitempty"`
+	Args             []string                   `json:"args,omitempty"`
+	Env              map[string]string          `json:"env,omitempty"`
+	WorkingDir       string                     `json:"workingDir,omitempty"`
+	RestartPolicy    string                     `json:"restartPolicy,omitempty"`
+	RestartSec       int                        `json:"restartSec,omitempty"`
 	Background       bool                       `json:"background,omitempty"`
-	PollInterval     int                        `json:"pollInterval,omitempty"`
 	Permissions      []string                   `json:"permissions,omitempty"`
 	ConfigSchema     []map[string]interface{}   `json:"configSchema,omitempty"`
 }
@@ -1135,26 +1204,42 @@ func InstallWebAppFromZip(zipPath string) (*WebAppManifest, error) {
 		return nil, fmt.Errorf("无效的应用 ID: %s (只允许字母、数字、连字符和下划线)", manifest.ID)
 	}
 
-	// 验证入口文件：wasmModule 和 main.js 至少有一个
+	// 验证入口文件：必须包含 main.js 或有效的可执行程序 (exec/binaries)
 	hasMainJS := false
-	hasWasm := false
+	hasExec := HasExecutable(manifest.Exec, manifest.Binaries)
+	expectedBin := selectBinaryCandidate(manifest.Exec, manifest.Binaries)
+	if hasExec && expectedBin == "" {
+		return nil, fmt.Errorf("manifest.json 未声明适用于当前平台 (%s/%s) 的可执行文件", runtime.GOOS, runtime.GOARCH)
+	}
+	expectedSlash := filepath.ToSlash(filepath.Clean(filepath.FromSlash(expectedBin)))
+	hasBinFile := false
 	for _, f := range r.File {
-		if f.Name == prefix+"main.js" || f.Name == "main.js" {
+		rel := f.Name
+		if prefix != "" && strings.HasPrefix(rel, prefix) {
+			rel = strings.TrimPrefix(rel, prefix)
+		}
+		rel = strings.TrimPrefix(filepath.ToSlash(filepath.Clean(filepath.FromSlash(rel))), "./")
+		if rel == "main.js" || f.Name == "main.js" {
 			hasMainJS = true
 		}
-		if manifest.WasmModule != "" && (f.Name == prefix+manifest.WasmModule || f.Name == manifest.WasmModule) {
-			hasWasm = true
+		if hasExec && (rel == expectedSlash || (runtime.GOOS == "windows" && rel == expectedSlash+".exe")) {
+			hasBinFile = true
 		}
 	}
-	if manifest.WasmModule != "" && !hasWasm {
-		return nil, fmt.Errorf("zip 中缺少声明的 wasm 文件: %s", manifest.WasmModule)
+	if hasExec && !hasBinFile {
+		return nil, fmt.Errorf("zip 中缺少声明的可执行文件: %s", expectedBin)
 	}
-	if manifest.WasmModule == "" && !hasMainJS {
-		return nil, fmt.Errorf("zip 中缺少入口文件 main.js（且未声明 wasmModule）")
+	if !hasMainJS && !hasExec {
+		return nil, fmt.Errorf("zip 中缺少入口文件 main.js 或可执行程序声明 (exec/binaries)")
+	}
+
+	// Stop existing process before overwriting binary files (especially required on Windows).
+	if hasExec {
+		_ = GetProcManager().Stop(manifest.ID)
 	}
 
 	targetDir := filepath.Join(GetWebAppsDir(), manifest.ID)
-	os.RemoveAll(targetDir)
+	cleanWebAppInstallDir(targetDir)
 	if err := os.MkdirAll(targetDir, 0755); err != nil {
 		return nil, fmt.Errorf("创建目录失败: %w", err)
 	}
@@ -1191,7 +1276,11 @@ func InstallWebAppFromZip(zipPath string) (*WebAppManifest, error) {
 		if err != nil {
 			continue
 		}
-		outFile, err := os.Create(destPath)
+		mode := os.FileMode(0644)
+		if f.Mode()&0111 != 0 {
+			mode = 0755
+		}
+		outFile, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 		if err != nil {
 			rc.Close()
 			continue
@@ -1201,17 +1290,73 @@ func InstallWebAppFromZip(zipPath string) (*WebAppManifest, error) {
 		rc.Close()
 	}
 
+	if hasExec {
+		if absBin, _, err := ResolveAppBinary(targetDir, manifest.Exec, manifest.Binaries); err == nil && runtime.GOOS != "windows" {
+			_ = os.Chmod(absBin, 0755)
+		}
+	}
+
 	RegisterWebAppInDB(&manifest)
 
 	return &manifest, nil
 }
 
+// cleanWebAppInstallDir removes old app payload files while preserving persistent data/ and logs/ directories.
+func cleanWebAppInstallDir(targetDir string) {
+	entries, err := os.ReadDir(targetDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.Name() == "data" || entry.Name() == "logs" {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(targetDir, entry.Name()))
+	}
+}
+
+func resolveCatalogDownloadURL(catalogApp map[string]interface{}) string {
+	resolve := func(raw string) string {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return ""
+		}
+		if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
+			return raw
+		}
+		if strings.HasPrefix(raw, "/") {
+			return appStoreBaseURL() + raw
+		}
+		return appStoreBaseURL() + "/" + raw
+	}
+	if downloads, ok := catalogApp["downloads"].(map[string]interface{}); ok {
+		platformKeys := []string{runtime.GOOS + "-" + runtime.GOARCH, runtime.GOOS}
+		for _, k := range platformKeys {
+			if entry, exists := downloads[k]; exists && entry != nil {
+				switch v := entry.(type) {
+				case string:
+					if u := resolve(v); u != "" {
+						return u
+					}
+				case map[string]interface{}:
+					if u, _ := v["zipUrl"].(string); resolve(u) != "" {
+						return resolve(u)
+					}
+				}
+			}
+		}
+	}
+	if dlCfg, ok := catalogApp["download"].(map[string]interface{}); ok {
+		if u, _ := dlCfg["zipUrl"].(string); resolve(u) != "" {
+			return resolve(u)
+		}
+	}
+	return ""
+}
+
 // InstallWebAppFromCatalog downloads a zip from the catalog and installs it.
 func InstallWebAppFromCatalog(ctx context.Context, appID string, catalogApp map[string]interface{}, reporter *ProgressReporter) error {
-	var dlURL string
-	if dlCfg, ok := catalogApp["download"].(map[string]interface{}); ok {
-		dlURL, _ = dlCfg["zipUrl"].(string)
-	}
+	dlURL := resolveCatalogDownloadURL(catalogApp)
 	if dlURL == "" {
 		return fmt.Errorf("应用 %s 缺少下载地址", appID)
 	}
@@ -1253,9 +1398,11 @@ func InstallWebAppFromCatalog(ctx context.Context, appID string, catalogApp map[
 		return err
 	}
 
-	db := database.DB()
-	db.Exec("UPDATE installed_apps SET status = ?, updated_at = ? WHERE id = ?",
-		"running", time.Now().UnixMilli(), manifest.ID)
+	if !HasExecutable(manifest.Exec, manifest.Binaries) {
+		db := database.DB()
+		db.Exec("UPDATE installed_apps SET status = ?, updated_at = ? WHERE id = ?",
+			"running", time.Now().UnixMilli(), manifest.ID)
+	}
 
 	return nil
 }
@@ -1275,14 +1422,23 @@ func RegisterWebAppInDB(m *WebAppManifest) {
 	installDir := filepath.Join(GetWebAppsDir(), m.ID)
 
 	// Build AppManifest from disk WebAppManifest
+	hasExec := HasExecutable(m.Exec, m.Binaries)
+	_, mainErr := os.Stat(filepath.Join(installDir, "main.js"))
+	hasMainJS := mainErr == nil
+
 	manifest := AppManifest{
 		Name:             m.Name,
 		Description:      m.Description,
 		Icon:             m.Icon,
 		Version:          m.Version,
-		WasmModule:       m.WasmModule,
+		Exec:             m.Exec,
+		Binaries:         m.Binaries,
+		Args:             m.Args,
+		Env:              m.Env,
+		WorkingDir:       m.WorkingDir,
+		RestartPolicy:    m.RestartPolicy,
+		RestartSec:       m.RestartSec,
 		Background:       m.Background,
-		PollInterval:     m.PollInterval,
 		Permissions:      m.Permissions,
 		FileAssociations: m.FileAssociations,
 		ConfigSchema:     m.ConfigSchema,
@@ -1299,29 +1455,35 @@ func RegisterWebAppInDB(m *WebAppManifest) {
 	if count > 0 {
 		log.Printf("[WebApp] RegisterWebAppInDB UPDATE (existing): %s", m.ID)
 		UpdateAppManifest(m.ID, manifest)
-		// For wasm apps, respect the autostart flag instead of blindly marking as running.
-		// The actual wasm process is started later by StartBackgroundApps, so only set
-		// "running" here if the app has no wasm module (pure static app, always available)
-		// or if autostart is enabled (wasm will be started shortly after).
 		status := "running"
-		if m.WasmModule != "" {
-			app, err := GetAppStatus(m.ID)
-			if err == nil && !app.Autostart {
-				status = "stopped"
+		if hasExec {
+			status = "stopped"
+			if st, err := GetProcManager().Status(m.ID); err == nil && st.State == ProcRunning {
+				status = "running"
 			}
 		}
 		database.DB().Exec("UPDATE installed_apps SET status = ?, install_dir = ?, updated_at = ? WHERE id = ?",
 			status, installDir, time.Now().UnixMilli(), m.ID)
 	} else {
 		log.Printf("[WebApp] RegisterWebAppInDB INSERT (new): %s", m.ID)
+		appType := "sideload"
+		status := "running"
+		autostart := m.Background
+		if hasExec {
+			status = "stopped"
+			if !hasMainJS {
+				appType = "binary"
+				autostart = true
+			}
+		}
 		app := &InstalledApp{
 			ID:         m.ID,
-			AppType:    "sideload",
-			Status:     "running",
+			AppType:    appType,
+			Status:     status,
 			Config:     "{}",
 			Manifest:   manifest,
 			InstallDir: installDir,
-			Autostart:  m.Background, // background apps default to autostart
+			Autostart:  autostart,
 		}
 		InsertInstalledApp(app)
 	}

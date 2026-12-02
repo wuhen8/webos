@@ -35,6 +35,30 @@ func EstimateTokens(s string) int {
 	return tokens / 4
 }
 
+// truncateUTF8 truncates s to at most maxRunes Unicode code points, appending "..." if truncated.
+func truncateUTF8(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "..."
+}
+
+// EstimateToolsTokens estimates the token count of tool definitions sent to the model.
+func EstimateToolsTokens(tools []ToolDef) int {
+	if len(tools) == 0 {
+		return 0
+	}
+	b, err := json.Marshal(tools)
+	if err != nil {
+		return len(tools) * 150
+	}
+	return EstimateTokens(string(b))
+}
+
 // EstimateMessageTokens estimates the token count of a single ChatMessage.
 func EstimateMessageTokens(msg ChatMessage) int {
 	tokens := 4 // message overhead (role, separators)
@@ -154,8 +178,10 @@ func BuildContext(ctx context.Context, cfg AIConfig, convID, systemPrompt string
 
 	systemMsg := ChatMessage{Role: "system", Content: systemPrompt}
 	compressed := false
+	threshold := int(float64(contextWindow) * 0.85)
 
 	// Step 1: If a summary exists, replace early messages with it
+	var summaryPrefix []ChatMessage
 	effectiveHistory := history
 	existingSummary, err := database.GetLatestSummary(convID)
 	if err != nil {
@@ -175,92 +201,126 @@ func BuildContext(ctx context.Context, cfg AIConfig, convID, systemPrompt string
 			}
 		}
 		if summaryEndIdx > 0 {
-			// Replace early messages with summary pair
-			afterSummary := sanitizeMessages(history[summaryEndIdx:])
-			result := make([]ChatMessage, 0, len(afterSummary)+3)
-			result = append(result, systemMsg)
-			result = append(result, ChatMessage{
-				Role:    "user",
-				Content: "以下是之前对话的摘要：\n\n" + existingSummary.Content,
-			})
-			result = append(result, ChatMessage{
-				Role:    "assistant",
-				Content: "好的，我已了解之前的对话内容。请继续。",
-			})
-			result = append(result, afterSummary...)
-			log.Printf("[ai] 使用摘要替换前 %d 条消息, 保留 %d 条后续消息", summaryEndIdx, len(afterSummary))
-			// Check if this is within budget
-			total := 0
-			for _, m := range result {
-				total += EstimateMessageTokens(m)
+			summaryPrefix = []ChatMessage{
+				{
+					Role:    "user",
+					Content: "以下是之前对话的摘要：\n\n" + existingSummary.Content,
+				},
+				{
+					Role:    "assistant",
+					Content: "好的，我已了解之前的对话内容。请继续。",
+				},
 			}
-			threshold := int(float64(contextWindow) * 0.85)
-			if total <= threshold {
-				return result, true, nil
-			}
-			// Still over budget — continue to truncation with the summary-replaced history
-			effectiveHistory = result[1:] // exclude system msg, will re-add below
+			effectiveHistory = history[summaryEndIdx:]
 			compressed = true
-			log.Printf("[ai] 摘要替换后仍超阈值 (%d > %d)，继续截断", total, threshold)
+			log.Printf("[ai] 使用摘要替换前 %d 条消息, 保留 %d 条后续消息", summaryEndIdx, len(effectiveHistory))
 		}
 	}
 
-	// Step 2: Check if within budget
+	sanitizedHistory := sanitizeMessages(effectiveHistory)
+
+	// Step 2: Check if within budget (including system prompt and pinned summary prefix)
 	totalTokens := EstimateMessageTokens(systemMsg)
-	for _, msg := range effectiveHistory {
+	for _, m := range summaryPrefix {
+		totalTokens += EstimateMessageTokens(m)
+	}
+	for _, msg := range sanitizedHistory {
 		totalTokens += EstimateMessageTokens(msg)
 	}
-	threshold := int(float64(contextWindow) * 0.85)
 	if totalTokens <= threshold {
-		result := make([]ChatMessage, 0, len(effectiveHistory)+1)
+		result := make([]ChatMessage, 0, 1+len(summaryPrefix)+len(sanitizedHistory))
 		result = append(result, systemMsg)
-		result = append(result, sanitizeMessages(effectiveHistory)...)
+		result = append(result, summaryPrefix...)
+		result = append(result, sanitizedHistory...)
 		return result, compressed, nil
 	}
 
-	// Step 3: Over budget — simple truncation (keep recent messages)
+	// Step 3: Over budget — truncate only non-summary history while keeping summaryPrefix pinned
 	log.Printf("[ai] 对话 %s token 估算 %d 超过阈值 %d，执行截断", convID, totalTokens, threshold)
-	splitPoint := findSafeSplitPoint(effectiveHistory, recentN)
-	if splitPoint == 0 {
-		result := make([]ChatMessage, 0, len(effectiveHistory)+1)
-		result = append(result, systemMsg)
-		result = append(result, sanitizeMessages(effectiveHistory)...)
-		return result, compressed, nil
+	splitPoint := findSafeSplitPoint(sanitizedHistory, recentN)
+	recentMessages := sanitizedHistory
+	if splitPoint > 0 {
+		recentMessages = sanitizedHistory[splitPoint:]
+		log.Printf("[ai] 截断: 丢弃 %d 条早期消息, 保留 %d 条最近消息", splitPoint, len(recentMessages))
 	}
 
-	recentMessages := effectiveHistory[splitPoint:]
-	log.Printf("[ai] 截断: 丢弃 %d 条早期消息, 保留 %d 条最近消息 (可使用 /compress 手动压缩)", splitPoint, len(recentMessages))
-	result := make([]ChatMessage, 0, len(recentMessages)+1)
+	result := make([]ChatMessage, 0, 1+len(summaryPrefix)+len(recentMessages))
 	result = append(result, systemMsg)
+	result = append(result, summaryPrefix...)
 	result = append(result, sanitizeMessages(recentMessages)...)
 	return result, true, nil
 }
 
-// sanitizeMessages removes orphaned tool messages from the history.
-// A tool message is orphaned if there is no preceding assistant message
-// with a matching tool_call ID. This prevents 400 errors from providers
-// that strictly validate message sequences.
+func hasNonEmptyContent(content interface{}) bool {
+	switch v := content.(type) {
+	case string:
+		return strings.TrimSpace(v) != ""
+	case []ContentPart:
+		return len(v) > 0
+	default:
+		return content != nil
+	}
+}
+
+// sanitizeMessages ensures tool_call/tool_result pairs are complete and properly ordered.
+// - Removes orphaned tool messages with no preceding matching assistant tool_call.
+// - Strips tool_calls from assistant messages if their contiguous tool responses are missing.
+// This prevents 400 errors from providers that strictly validate message sequences.
 func sanitizeMessages(messages []ChatMessage) []ChatMessage {
-	// Collect all tool_call IDs from assistant messages
-	validToolCallIDs := make(map[string]bool)
-	for _, msg := range messages {
-		if msg.Role == "assistant" {
+	result := make([]ChatMessage, 0, len(messages))
+	for i := 0; i < len(messages); i++ {
+		msg := messages[i]
+		if msg.Role == "tool" {
+			log.Printf("[ai] sanitize: 移除孤立的 tool 消息 (tool_call_id=%s)", msg.ToolCallID)
+			continue
+		}
+
+		if msg.Role == "assistant" && len(msg.ToolCalls) > 0 {
+			// Scan contiguous tool messages immediately following this assistant message
+			respondedIDs := make(map[string]bool)
+			j := i + 1
+			for j < len(messages) && messages[j].Role == "tool" {
+				if messages[j].ToolCallID != "" {
+					respondedIDs[messages[j].ToolCallID] = true
+				}
+				j++
+			}
+
+			keptCalls := make([]ToolCall, 0, len(msg.ToolCalls))
+			keptIDs := make(map[string]bool, len(msg.ToolCalls))
 			for _, tc := range msg.ToolCalls {
-				if tc.ID != "" {
-					validToolCallIDs[tc.ID] = true
+				if tc.ID != "" && respondedIDs[tc.ID] {
+					keptCalls = append(keptCalls, tc)
+					keptIDs[tc.ID] = true
+				} else {
+					log.Printf("[ai] sanitize: 移除未收到响应的 tool_call (id=%s, name=%s)", tc.ID, tc.Function.Name)
 				}
 			}
-		}
-	}
 
-	result := make([]ChatMessage, 0, len(messages))
-	for _, msg := range messages {
-		if msg.Role == "tool" {
-			if msg.ToolCallID == "" || !validToolCallIDs[msg.ToolCallID] {
-				log.Printf("[ai] sanitize: 移除孤立的 tool 消息 (tool_call_id=%s)", msg.ToolCallID)
-				continue
+			if len(keptCalls) > 0 {
+				cp := msg
+				cp.ToolCalls = keptCalls
+				result = append(result, cp)
+				emittedToolIDs := make(map[string]bool, len(keptCalls))
+				for k := i + 1; k < j; k++ {
+					tmsg := messages[k]
+					if keptIDs[tmsg.ToolCallID] && !emittedToolIDs[tmsg.ToolCallID] {
+						result = append(result, tmsg)
+						emittedToolIDs[tmsg.ToolCallID] = true
+					} else {
+						log.Printf("[ai] sanitize: 移除无效或重复的 tool 消息 (tool_call_id=%s)", tmsg.ToolCallID)
+					}
+				}
+			} else if hasNonEmptyContent(msg.Content) {
+				cp := msg
+				cp.ToolCalls = nil
+				result = append(result, cp)
 			}
+
+			i = j - 1
+			continue
 		}
+
 		result = append(result, msg)
 	}
 	return result
@@ -271,15 +331,17 @@ func rowsToMessages(rows []database.AIMessageRow) []ChatMessage {
 	var msgs []ChatMessage
 	for _, r := range rows {
 		content := r.Content
+		isErr := false
 		// Strip leaked <think>/</think> tags from content to prevent context pollution
 		if r.Role == "assistant" {
 			content = stripThinkTags(content)
 		} else if r.Role == "tool" {
-			content = decodeStoredToolMessage(content)
+			content, isErr = decodeStoredToolMessage(content)
 		}
 		msg := ChatMessage{
 			Role:    r.Role,
 			Content: content,
+			IsError: isErr,
 		}
 		if r.ToolCalls.Valid && r.ToolCalls.String != "" {
 			var calls []ToolCall

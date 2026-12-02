@@ -1,10 +1,10 @@
 import { useState, useRef, useEffect, useCallback, memo, type ComponentProps } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Bot, Send, AlertCircle, Settings2, Zap, Copy, Check } from 'lucide-react'
+import { Bot, Send, Square, AlertCircle, Settings2, Zap, Copy, Check } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import rehypeHighlight from 'rehype-highlight'
-import { chatSend, onChatEvent, type ChatEvent, type ToolCall, type TokenUsage } from './chatService'
+import { chatSend, chatStop, onChatEvent, type ChatEvent, type ToolCall, type TokenUsage } from './chatService'
 import { request, registerReconnectHook } from '@/stores/webSocketStore'
 import { copyToClipboard } from '@/utils'
 import { useWindowStore } from '@/stores/windowStore'
@@ -192,17 +192,25 @@ export default function ChatContent() {
   const composingRef = useRef(false)
   const rafRef = useRef(0)
   const thinkingRafRef = useRef(0)
+  const shellRafRef = useRef(0)
   const convIdRef = useRef(convId)
+  const convEpochRef = useRef(0)
   const streamTimeoutRef = useRef<ReturnType<typeof setTimeout>>(undefined)
   const messageRequestRef = useRef(0)
 
   useEffect(() => { convIdRef.current = convId }, [convId])
 
-  const resetStreamTimeout = useCallback(() => {
-    if (streamTimeoutRef.current) clearTimeout(streamTimeoutRef.current)
-    streamTimeoutRef.current = setTimeout(() => {
-      setStreaming(false)
-    }, 120_000)
+  const loadConversationMessages = useCallback(async (id: string) => {
+    if (!id) {
+      setMessages([])
+      return
+    }
+    const reqId = ++messageRequestRef.current
+    try {
+      const data = await request('chat.messages', { conversationId: id })
+      if (reqId !== messageRequestRef.current || id !== convIdRef.current) return
+      if (Array.isArray(data)) setMessages(buildMessageBlocks(data))
+    } catch { /* ignore */ }
   }, [])
 
   const clearStreamTimeout = useCallback(() => {
@@ -211,6 +219,29 @@ export default function ChatContent() {
       streamTimeoutRef.current = undefined
     }
   }, [])
+
+  const resetStreamTimeout = useCallback(() => {
+    clearStreamTimeout()
+    streamTimeoutRef.current = setTimeout(async () => {
+      const cid = convIdRef.current
+      if (!cid) {
+        setStreaming(false)
+        setCurrentConversationActive(false)
+        return
+      }
+      try {
+        const status: any = await request('chat.status', { conversationId: cid })
+        if (cid !== convIdRef.current) return
+        if (status?.active) {
+          resetStreamTimeout()
+          return
+        }
+      } catch { /* fall through */ }
+      setStreaming(false)
+      setCurrentConversationActive(false)
+      loadConversationMessages(cid)
+    }, 90_000)
+  }, [clearStreamTimeout, loadConversationMessages])
 
   const resetTransientState = useCallback(() => {
     setStreaming(false)
@@ -225,6 +256,10 @@ export default function ChatContent() {
     if (thinkingRafRef.current) {
       cancelAnimationFrame(thinkingRafRef.current)
       thinkingRafRef.current = 0
+    }
+    if (shellRafRef.current) {
+      cancelAnimationFrame(shellRafRef.current)
+      shellRafRef.current = 0
     }
     clearStreamTimeout()
   }, [clearStreamTimeout])
@@ -248,19 +283,6 @@ export default function ChatContent() {
           model: c.Model || c.model,
         })))
       }
-    } catch { /* ignore */ }
-  }, [])
-
-  const loadConversationMessages = useCallback(async (id: string) => {
-    if (!id) {
-      setMessages([])
-      return
-    }
-    const reqId = ++messageRequestRef.current
-    try {
-      const data = await request('chat.messages', { conversationId: id })
-      if (reqId !== messageRequestRef.current || id !== convIdRef.current) return
-      if (Array.isArray(data)) setMessages(buildMessageBlocks(data))
     } catch { /* ignore */ }
   }, [])
 
@@ -315,6 +337,7 @@ export default function ChatContent() {
   }, [restoreConversationState])
 
   const handleNewChat = useCallback(() => {
+    convEpochRef.current += 1
     convIdRef.current = ''
     setConvId('')
     setMessages([])
@@ -324,6 +347,7 @@ export default function ChatContent() {
   }, [resetTransientState])
 
   const handleSelectConversation = useCallback(async (id: string) => {
+    convEpochRef.current += 1
     convIdRef.current = id
     setConvId(id)
     setMessages([])
@@ -347,12 +371,7 @@ export default function ChatContent() {
         return
       }
 
-      if (event.conversationId && !convIdRef.current) {
-        convIdRef.current = event.conversationId
-        setConvId(event.conversationId)
-      }
-
-      if (event.conversationId && convIdRef.current && event.conversationId !== convIdRef.current) {
+      if (event.conversationId && event.conversationId !== convIdRef.current) {
         return
       }
 
@@ -487,9 +506,9 @@ export default function ChatContent() {
             if (stream === 'stderr') prev.stderr += data
             else prev.stdout += data
             shellOutputs.current.set(toolCallId, prev)
-            if (!rafRef.current) {
-              rafRef.current = requestAnimationFrame(() => {
-                rafRef.current = 0
+            if (!shellRafRef.current) {
+              shellRafRef.current = requestAnimationFrame(() => {
+                shellRafRef.current = 0
                 setMessages(msgs => msgs.map(m =>
                   m.type === 'tool_call' && m.toolCall?.id === toolCallId && !m.toolResult
                     ? { ...m, shellOutput: { ...shellOutputs.current.get(toolCallId)! } }
@@ -518,18 +537,30 @@ export default function ChatContent() {
           setStreaming(false)
           setCurrentConversationActive(false)
           const finalContent = streamBuf.current
+          const finalThinking = thinkingBuf.current
           streamBuf.current = ''
           thinkingBuf.current = ''
           pendingToolCalls.current.clear()
           shellOutputs.current.clear()
           if (rafRef.current) { cancelAnimationFrame(rafRef.current); rafRef.current = 0 }
           if (thinkingRafRef.current) { cancelAnimationFrame(thinkingRafRef.current); thinkingRafRef.current = 0 }
+          if (shellRafRef.current) { cancelAnimationFrame(shellRafRef.current); shellRafRef.current = 0 }
           setMessages(prev => {
-            const cleaned = prev.map(m =>
+            let cleaned = prev.map(m =>
               m.type === 'tool_call' && !m.toolResult
                 ? { ...m, toolResult: { tool_call_id: m.toolCall!.id, content: t('apps.aiChat.chat.completed'), is_error: false }, shellOutput: undefined }
                 : m
             )
+            if (finalThinking) {
+              const lastThinkIdx = cleaned.findLastIndex(m => m.type === 'thinking')
+              const hasAfterThink = lastThinkIdx >= 0 && cleaned.slice(lastThinkIdx + 1).some(m => m.type === 'assistant' || m.type === 'tool_call')
+              if (lastThinkIdx >= 0 && !hasAfterThink) {
+                cleaned = [...cleaned]
+                cleaned[lastThinkIdx] = { ...cleaned[lastThinkIdx], content: finalThinking }
+              } else {
+                cleaned = [...cleaned, { id: `think-${Date.now()}`, type: 'thinking', content: finalThinking, timestamp: Date.now() }]
+              }
+            }
             const lastAssistantIdx = cleaned.findLastIndex(m => m.type === 'assistant')
             const hasToolCallAfter = lastAssistantIdx >= 0 && cleaned.slice(lastAssistantIdx + 1).some(m => m.type === 'tool_call')
             if (lastAssistantIdx >= 0 && !hasToolCallAfter) {
@@ -551,10 +582,6 @@ export default function ChatContent() {
             }
             return cleaned
           })
-          if (!convIdRef.current && event.conversationId) {
-            convIdRef.current = event.conversationId
-            setConvId(event.conversationId)
-          }
           loadConversations()
           break
         }
@@ -569,6 +596,7 @@ export default function ChatContent() {
           shellOutputs.current.clear()
           if (rafRef.current) { cancelAnimationFrame(rafRef.current); rafRef.current = 0 }
           if (thinkingRafRef.current) { cancelAnimationFrame(thinkingRafRef.current); thinkingRafRef.current = 0 }
+          if (shellRafRef.current) { cancelAnimationFrame(shellRafRef.current); shellRafRef.current = 0 }
           setMessages(prev => [
             ...prev.map(m =>
               m.type === 'tool_call' && !m.toolResult
@@ -661,17 +689,15 @@ export default function ChatContent() {
     }
   }, [clearStreamTimeout, handleNewChat, handleSelectConversation, loadConversations, resetStreamTimeout, t])
 
-  const handleSend = async () => {
-    const text = input.trim()
-    if (!text) return
-
-    const draftConfig = !convIdRef.current ? draftModelConfig : null
+  const dispatchMessage = async (text: string) => {
+    const epoch = convEpochRef.current
+    const targetConvId = convIdRef.current || ''
+    const draftConfig = !targetConvId ? draftModelConfig : null
+    const isCommand = text.startsWith('/')
 
     setMessages(prev => [...prev, { id: `user-${Date.now()}`, type: 'user', content: text, timestamp: Date.now() }])
-    setInput('')
-    setShowCommands(false)
 
-    if (!text.startsWith('/')) {
+    if (!isCommand) {
       setStreaming(true)
       setCurrentConversationActive(true)
       streamBuf.current = ''
@@ -679,7 +705,51 @@ export default function ChatContent() {
       resetStreamTimeout()
     }
 
-    chatSend(convIdRef.current || '', text, draftConfig)
+    try {
+      const res = await chatSend(targetConvId, text, draftConfig)
+      if (epoch !== convEpochRef.current) return
+      if (!res?.accepted) {
+        if (!isCommand) {
+          clearStreamTimeout()
+          setStreaming(false)
+          setCurrentConversationActive(false)
+        }
+        setMessages(prev => [...prev, {
+          id: `err-${Date.now()}`,
+          type: 'error',
+          content: res?.reason || t('apps.aiChat.chat.unknownError'),
+          timestamp: Date.now(),
+        }])
+        return
+      }
+      if (res.conversationId && !convIdRef.current && !isCommand) {
+        convIdRef.current = res.conversationId
+        setConvId(res.conversationId)
+        loadConversations()
+      }
+    } catch (err: any) {
+      if (epoch !== convEpochRef.current) return
+      if (!isCommand) {
+        clearStreamTimeout()
+        setStreaming(false)
+        setCurrentConversationActive(false)
+      }
+      setMessages(prev => [...prev, {
+        id: `err-${Date.now()}`,
+        type: 'error',
+        content: err?.message || t('apps.aiChat.chat.unknownError'),
+        timestamp: Date.now(),
+      }])
+    }
+  }
+
+  const handleSend = () => {
+    const text = input.trim()
+    if (!text) return
+
+    setInput('')
+    setShowCommands(false)
+    void dispatchMessage(text)
     setTimeout(() => {
       if (inputRef.current) {
         inputRef.current.style.height = 'auto'
@@ -687,6 +757,16 @@ export default function ChatContent() {
         inputRef.current.focus()
       }
     }, 50)
+  }
+
+  const handleStop = async () => {
+    const cid = convIdRef.current
+    if (!cid) return
+    try {
+      await chatStop(cid)
+    } catch { /* ignore */ }
+    resetTransientState()
+    setCurrentConversationActive(false)
   }
 
   const handleDeleteConversation = async (id: string) => {
@@ -755,13 +835,9 @@ export default function ChatContent() {
       setShowCommands(false)
       inputRef.current?.focus()
     } else {
-      setInput(`/${cmd.Name}`)
+      setInput('')
       setShowCommands(false)
-      setTimeout(() => {
-        setMessages(prev => [...prev, { id: `user-${Date.now()}`, type: 'user', content: `/${cmd.Name}`, timestamp: Date.now() }])
-        chatSend(convIdRef.current || '', `/${cmd.Name}`, !convIdRef.current ? draftModelConfig : null)
-        setInput('')
-      }, 0)
+      void dispatchMessage(`/${cmd.Name}`)
     }
   }
 
@@ -974,6 +1050,15 @@ export default function ChatContent() {
               }}
               disabled={showConfig}
             />
+            {currentConversationBusy && convId && (
+              <button
+                onClick={handleStop}
+                className="p-1.5 rounded-lg bg-red-50 text-red-500 border border-red-200 hover:bg-red-100 transition-colors shrink-0"
+                title={t('apps.aiChat.chat.stop')}
+              >
+                <Square className="h-4 w-4 fill-current" />
+              </button>
+            )}
             <button
               onClick={handleSend}
               disabled={!input.trim()}

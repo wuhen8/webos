@@ -39,12 +39,12 @@ export const dockerService = {
   },
   async composeRead(projectDir: string): Promise<{ composePath: string; content: string }> {
     const composePath = `${projectDir}/${COMPOSE_FILE}`
-    const { content } = await fsService.read(NODE_ID, composePath)
+    const content = await fsService.readText(NODE_ID, composePath)
     return { composePath, content }
   },
   async daemonConfigRead(): Promise<{ content: string }> {
     try {
-      const { content } = await fsService.read(NODE_ID, DAEMON_JSON_PATH)
+      const content = await fsService.readText(NODE_ID, DAEMON_JSON_PATH)
       return { content }
     } catch { return { content: '{}' } }
   },

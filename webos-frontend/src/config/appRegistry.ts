@@ -75,6 +75,14 @@ function localizeAppConfig(app: AppConfig): AppConfig {
     ...app,
     name: resolveI18nText(app.name),
     menus: app.menus.map(localizeMenu),
+    ...(app.fileAssociations
+      ? {
+          fileAssociations: app.fileAssociations.map((assoc) => ({
+            ...assoc,
+            ...(assoc.label ? { label: resolveI18nText(assoc.label) } : {}),
+          })),
+        }
+      : {}),
   }
 }
 

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"webos-backend/internal/ai"
-	"webos-backend/internal/auth"
 	"webos-backend/internal/pubsub"
 	"webos-backend/internal/service"
 
@@ -72,8 +71,8 @@ func HandleUnifiedWS(w http.ResponseWriter, r *http.Request) {
 		conn.WriteJSON(jsonrpcNotification{JSONRPC: "2.0", Method: "auth", Params: map[string]string{"status": "error", "message": "first message must be {\"jsonrpc\":\"2.0\",\"method\":\"auth\",\"params\":{\"token\":\"...\"}}"}})
 		return
 	}
-	claims, err := auth.ValidateToken(authMsg.Params.Token)
-	if err != nil {
+	username, authType, valid := validateJWTOrAPIToken(authMsg.Params.Token)
+	if !valid {
 		conn.WriteJSON(jsonrpcNotification{JSONRPC: "2.0", Method: "auth", Params: map[string]string{"status": "error", "message": "invalid or expired token"}})
 		return
 	}
@@ -88,7 +87,8 @@ func HandleUnifiedWS(w http.ResponseWriter, r *http.Request) {
 		Params: map[string]interface{}{
 			"status": "ok",
 			"data": map[string]interface{}{
-				"username": claims.Username,
+				"username": username,
+				"authType": authType,
 				"avatar":   "",
 				"homePath": "~",
 				"connId":   connID,
@@ -102,7 +102,7 @@ func HandleUnifiedWS(w http.ResponseWriter, r *http.Request) {
 
 	wc := &WSConn{
 		ConnID:   connID,
-		Username: claims.Username,
+		Username: username,
 		Done:     done,
 		WriteJSON: func(v interface{}) error {
 			writeMu.Lock()
@@ -129,22 +129,31 @@ func HandleUnifiedWS(w http.ResponseWriter, r *http.Request) {
 		wc.Notify("scheduled_job.changed", status)
 	})
 
-	// Register per-connection ClientContext (inherits web capabilities) and sink.
-	// Each tab/refresh gets its own identity so sink routing and SystemHint both work.
-	ai.RegisterClientContext(&ai.ClientContext{
-		ID:           connID,
-		Platform:     "web",
-		DisplayName:  "Web UI",
-		Capabilities: []string{"markdown", "code_blocks", "images", "html", "tables", "latex"},
-		SystemHint:   ai.GetClientContext("web").SystemHint,
-	})
+	// Register per-connection ClientContext and sink.
+	// Each tab/external client gets its own identity so sink routing and SystemHint both work.
+	defaultCtx := &ai.ClientContext{
+		ID: connID,
+	}
+	if authType == "api_token" {
+		defaultCtx.Platform = "api"
+		defaultCtx.DisplayName = "External API"
+	} else {
+		defaultCtx.Platform = "web"
+		defaultCtx.DisplayName = "Web UI"
+		defaultCtx.Capabilities = []string{"markdown", "code_blocks", "images", "html", "tables", "latex"}
+		if webCC := ai.GetClientContext("web"); webCC != nil {
+			defaultCtx.SystemHint = webCC.SystemHint
+		}
+	}
+	ai.RegisterClientContext(defaultCtx)
 	aiSink := &wsSink{writeJSON: wc.WriteJSON}
+	wc.ChatSink = aiSink
 	sysCtx := chatSvc.GetSystemContext()
 	aiSinkID := connID
 	sysCtx.Subscribe(aiSinkID, aiSink)
 	userSinkID := ""
-	if claims.Username != "" {
-		userSinkID = "user:" + claims.Username + "#" + connID
+	if username != "" {
+		userSinkID = "user:" + username + "#" + connID
 		sysCtx.Subscribe(userSinkID, aiSink)
 	}
 	// Send current executor status immediately
@@ -180,6 +189,7 @@ func HandleUnifiedWS(w http.ResponseWriter, r *http.Request) {
 
 	// ── Cleanup on exit ──
 	defer func() {
+		wc.CleanupClientContexts()
 		chatSvc.GetSystemContext().Unsubscribe(aiSinkID)
 		if userSinkID != "" {
 			chatSvc.GetSystemContext().Unsubscribe(userSinkID)
@@ -254,6 +264,19 @@ func HandleUnifiedWS(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+func init() {
+	RegisterHandlers(map[string]Handler{
+		"ping": func(c *WSConn, raw json.RawMessage) {
+			var p struct{ baseReq }
+			_ = json.Unmarshal(raw, &p)
+			c.Reply("ping", p.ReqID, map[string]interface{}{
+				"ok":        true,
+				"timestamp": time.Now().UnixMilli(),
+			})
+		},
+	})
 }
 
 // wsPubsubSink adapts a WSConn to the pubsub.Sink interface.

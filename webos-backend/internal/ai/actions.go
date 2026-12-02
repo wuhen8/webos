@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"webos-backend/internal/database"
@@ -143,11 +144,44 @@ func ActionSubmitBackgroundTask(title, command string) string {
 // Context compression
 // ---------------------------------------------------------------------------
 
+var (
+	compressLocksMu sync.Mutex
+	compressLocks   = make(map[string]*sync.Mutex)
+)
+
+func getCompressLock(convID string) *sync.Mutex {
+	compressLocksMu.Lock()
+	defer compressLocksMu.Unlock()
+	m, ok := compressLocks[convID]
+	if !ok {
+		m = &sync.Mutex{}
+		compressLocks[convID] = m
+	}
+	return m
+}
+
+func deleteCompressLock(convID string) {
+	compressLocksMu.Lock()
+	delete(compressLocks, convID)
+	compressLocksMu.Unlock()
+}
+
 // ActionCompress compresses the conversation context. Returns result or error.
 func ActionCompress(convID string) (*CompressResult, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	return ActionCompressWithContext(ctx, convID)
+}
+
+// ActionCompressWithContext compresses the conversation context under the provided context.
+func ActionCompressWithContext(ctx context.Context, convID string) (*CompressResult, error) {
 	if convID == "" {
 		return nil, actionErr("当前没有活跃对话，无法压缩。")
 	}
+
+	lock := getCompressLock(convID)
+	lock.Lock()
+	defer lock.Unlock()
 
 	cfg, err := loadAIConfig(convID, "", "")
 	if err != nil {
@@ -212,10 +246,10 @@ func ActionCompress(convID string) (*CompressResult, error) {
 		log.Printf("[ai] 首次压缩对话 %s: %d 条早期消息", convID, len(toCompress))
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	compressCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 
-	summaryContent, err := GenerateSummary(ctx, *cfg, toCompress)
+	summaryContent, err := GenerateSummary(compressCtx, *cfg, toCompress)
 	if err != nil {
 		return nil, actionErr("摘要生成失败: " + err.Error())
 	}

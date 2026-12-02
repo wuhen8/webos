@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -76,11 +77,25 @@ type anthropicContentBlockDelta struct {
 	} `json:"delta"`
 }
 
+type anthropicMessageStart struct {
+	Type    string `json:"type"`
+	Message struct {
+		Usage struct {
+			InputTokens              int `json:"input_tokens"`
+			CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+			CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+		} `json:"usage"`
+	} `json:"message"`
+}
+
 type anthropicMessageDelta struct {
 	Type  string `json:"type"`
 	Delta struct {
 		StopReason string `json:"stop_reason"`
 	} `json:"delta"`
+	Usage struct {
+		OutputTokens int `json:"output_tokens"`
+	} `json:"usage"`
 }
 
 type anthropicErrorEvent struct {
@@ -139,6 +154,7 @@ func convertMessagesForAnthropic(messages []ChatMessage) (string, []anthropicMes
 				Type:      "tool_result",
 				ToolUseID: msg.ToolCallID,
 				Content:   extractTextContent(msg.Content),
+				IsError:   msg.IsError,
 			}
 			// Check if this is consecutive with other tool results
 			if len(result) > 0 && result[len(result)-1].Role == "user" {
@@ -323,18 +339,7 @@ func chatStreamAnthropic(ctx context.Context, cfg AIConfig, messages []ChatMessa
 
 	// Context cancellation watcher: close response body when context is cancelled.
 	// This unblocks scanner.Scan() which may be stuck in Read().
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			resp.Body.Close()
-		case <-done:
-		}
-	}()
-	defer func() {
-		close(done)
-		resp.Body.Close()
-	}()
+	defer watchContextCancel(ctx, resp.Body)()
 
 	// Parse Anthropic SSE stream
 	// Track content blocks by index
@@ -346,13 +351,15 @@ func chatStreamAnthropic(ctx context.Context, cfg AIConfig, messages []ChatMessa
 	}
 	blocks := make(map[int]*blockInfo)
 	var isToolUse bool
+	var streamUsage StreamUsage
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
 	var eventType string
+	streamDone := false
 
-	for scanner.Scan() {
+	for !streamDone && scanner.Scan() {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -360,12 +367,13 @@ func chatStreamAnthropic(ctx context.Context, cfg AIConfig, messages []ChatMessa
 		line := scanner.Text()
 
 		// SSE event type line
-		if strings.HasPrefix(line, "event: ") {
-			eventType = strings.TrimPrefix(line, "event: ")
+		if ev, ok := parseSSEField(line, "event:"); ok {
+			eventType = ev
 			continue
 		}
 
-		if !strings.HasPrefix(line, "data: ") {
+		data, ok := parseSSEField(line, "data:")
+		if !ok {
 			// 检测非标准的裸 JSON 错误（某些代理/中转服务会直接发送错误 JSON）
 			if strings.HasPrefix(line, "{") {
 				var rawErr struct {
@@ -381,9 +389,18 @@ func chatStreamAnthropic(ctx context.Context, cfg AIConfig, messages []ChatMessa
 			}
 			continue
 		}
-		data := strings.TrimPrefix(line, "data: ")
 
 		switch eventType {
+		case "message_start":
+			var ev anthropicMessageStart
+			if err := json.Unmarshal([]byte(data), &ev); err == nil {
+				u := ev.Message.Usage
+				totalIn := u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens
+				if totalIn > 0 {
+					streamUsage.InputTokens = totalIn
+				}
+			}
+
 		case "content_block_start":
 			var ev anthropicContentBlockStart
 			if err := json.Unmarshal([]byte(data), &ev); err != nil {
@@ -430,7 +447,15 @@ func chatStreamAnthropic(ctx context.Context, cfg AIConfig, messages []ChatMessa
 			if ev.Delta.StopReason == "tool_use" {
 				isToolUse = true
 			}
-			cb(StreamDelta{Done: true, ToolUse: isToolUse})
+			if ev.Usage.OutputTokens > 0 {
+				streamUsage.OutputTokens = ev.Usage.OutputTokens
+			}
+			var usagePtr *StreamUsage
+			if streamUsage.InputTokens > 0 || streamUsage.OutputTokens > 0 {
+				u := streamUsage
+				usagePtr = &u
+			}
+			cb(StreamDelta{Done: true, ToolUse: isToolUse, Usage: usagePtr})
 
 		case "error":
 			var ev anthropicErrorEvent
@@ -440,7 +465,7 @@ func chatStreamAnthropic(ctx context.Context, cfg AIConfig, messages []ChatMessa
 			return nil, fmt.Errorf("Anthropic stream error: %s", ev.Error.Message)
 
 		case "message_stop":
-			// Stream complete
+			streamDone = true
 		}
 
 		eventType = ""
@@ -450,10 +475,16 @@ func chatStreamAnthropic(ctx context.Context, cfg AIConfig, messages []ChatMessa
 		return nil, fmt.Errorf("read SSE stream: %w", err)
 	}
 
-	// Collect tool calls from blocks
+	// Collect tool calls from blocks in sorted index order
+	indices := make([]int, 0, len(blocks))
+	for idx := range blocks {
+		indices = append(indices, idx)
+	}
+	sort.Ints(indices)
+
 	var toolCalls []ToolCall
-	for i := 0; i < len(blocks); i++ {
-		bi := blocks[i]
+	for _, idx := range indices {
+		bi := blocks[idx]
 		if bi == nil || bi.blockType != "tool_use" {
 			continue
 		}

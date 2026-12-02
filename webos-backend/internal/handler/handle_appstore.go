@@ -28,6 +28,7 @@ func init() {
 		"appstore.uninstall":     handleAppstoreUninstall,
 		"appstore.start":         handleAppstoreStart,
 		"appstore.stop":          handleAppstoreStop,
+		"appstore.restart":       handleAppstoreRestart,
 		"appstore.update":        handleAppstoreUpdate,
 		"appstore.app_status":    handleAppstoreAppStatus,
 		"appstore.update_config": handleAppstoreUpdateConfig,
@@ -121,6 +122,18 @@ func handleAppstoreStop(c *WSConn, raw json.RawMessage) {
 	}
 	go func() {
 		c.ReplyResult("appstore.stop", p.ReqID, nil, service.StopApp(p.AppID))
+	}()
+}
+
+func handleAppstoreRestart(c *WSConn, raw json.RawMessage) {
+	var p appReq
+	json.Unmarshal(raw, &p)
+	if p.AppID == "" {
+		c.ReplyErr("appstore.restart", p.ReqID, errRequired("appId"))
+		return
+	}
+	go func() {
+		c.ReplyResult("appstore.restart", p.ReqID, nil, service.RestartApp(p.AppID))
 	}()
 }
 

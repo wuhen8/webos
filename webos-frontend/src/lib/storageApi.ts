@@ -80,39 +80,9 @@ function listStorageFiles(nodeId: string, path: string, opts?: { limit?: number;
 }
 
 export const fsApi = {
+  ...fsService,
   list: listStorageFiles,
-
-  read(nodeId: string, path: string) {
-    return fsService.read(nodeId, path)
-  },
-
-  write(nodeId: string, path: string, content: string) {
-    return fsService.write(nodeId, path, content)
-  },
-
-  mkdir(nodeId: string, path: string, name: string) {
-    return fsService.mkdir(nodeId, path, name)
-  },
-
-  createFile(nodeId: string, path: string, name: string) {
-    return fsService.create(nodeId, path, name)
-  },
-
-  delete(nodeId: string, paths: string[], reqId?: string) {
-    return fsService.delete(nodeId, paths, reqId)
-  },
-
-  rename(nodeId: string, path: string, oldName: string, newName: string) {
-    return fsService.rename(nodeId, path, oldName, newName)
-  },
-
-  copy(srcNodeId: string, paths: string[], to: string, dstNodeId?: string, reqId?: string) {
-    return fsService.copy(srcNodeId, paths, to, dstNodeId, reqId)
-  },
-
-  move(srcNodeId: string, paths: string[], to: string, dstNodeId?: string, reqId?: string) {
-    return fsService.move(srcNodeId, paths, to, dstNodeId, reqId)
-  },
+  createFile: fsService.create,
 
   // These remain HTTP-based (binary streams not suitable for WebSocket)
   upload(nodeId: string, path: string, file: File, onProgress?: (loaded: number, total: number) => void, customFileName?: string) {
@@ -152,46 +122,6 @@ export const fsApi = {
   async presign(nodeId: string, path: string, method: 'GET' | 'PUT' = 'GET'): Promise<string> {
     const resp = await fsService.presign(nodeId, path, method)
     return resp?.url || ''
-  },
-
-  stat(nodeId: string, path: string) {
-    return fsService.stat(nodeId, path)
-  },
-
-  statCancel(nodeId: string, path: string) {
-    fsService.statCancel(nodeId, path)
-  },
-
-  extract(nodeId: string, path: string, dest?: string, password?: string, reqId?: string) {
-    return fsService.extract(nodeId, path, dest, password, reqId)
-  },
-
-  compress(nodeId: string, paths: string[], output: string, reqId?: string) {
-    return fsService.compress(nodeId, paths, output, reqId)
-  },
-
-  checkPassword(nodeId: string, path: string) {
-    return fsService.checkPassword(nodeId, path)
-  },
-
-  offlineDownload(nodeId: string, path: string, urls: string[]) {
-    return fsService.offlineDownload(nodeId, path, urls)
-  },
-
-  trashList(nodeId: string) {
-    return fsService.trashList(nodeId)
-  },
-
-  trashRestore(nodeId: string, trashIds: string[]) {
-    return fsService.trashRestore(nodeId, trashIds)
-  },
-
-  trashDelete(nodeId: string, trashIds: string[]) {
-    return fsService.trashDelete(nodeId, trashIds)
-  },
-
-  trashEmpty(nodeId: string) {
-    return fsService.trashEmpty(nodeId)
   },
 
   // Chunked upload for large files (> 10MB)

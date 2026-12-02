@@ -91,3 +91,35 @@ func DeleteAPIToken(id int64) error {
 	}
 	return nil
 }
+
+// GetOrCreateAppAPIToken returns a persistent API token scoped to an installed app,
+// creating one if it does not yet exist.
+func GetOrCreateAppAPIToken(appID string) (string, error) {
+	if db == nil {
+		return "", fmt.Errorf("database not initialized")
+	}
+	name := "app:" + appID
+	var token string
+	var expiresAt int64
+	err := db.QueryRow(
+		"SELECT token, expires_at FROM api_tokens WHERE name=? ORDER BY id DESC LIMIT 1",
+		name,
+	).Scan(&token, &expiresAt)
+	if err == nil && token != "" && (expiresAt == 0 || time.Now().Unix() <= expiresAt) {
+		return token, nil
+	}
+	row, err := CreateAPIToken(name, 0)
+	if err != nil {
+		return "", err
+	}
+	return row.Token, nil
+}
+
+// DeleteAppAPIToken deletes any persistent API tokens created for an app.
+func DeleteAppAPIToken(appID string) error {
+	if db == nil {
+		return nil
+	}
+	_, err := db.Exec("DELETE FROM api_tokens WHERE name=?", "app:"+appID)
+	return err
+}

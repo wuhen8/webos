@@ -172,7 +172,7 @@ export default function SharingTab() {
 
   const loadConfig = useCallback(async (proto: SharingProtocol) => {
     try {
-      const { content } = await fsService.read(NODE_ID, configPaths[proto])
+      const content = await fsService.readText(NODE_ID, configPaths[proto])
       setRawConfigs(r => ({ ...r, [proto]: content }))
       setFormConfig(c => ({ ...c, [proto]: parsers[proto](content) }))
     } catch { /* file doesn't exist, keep defaults */ }

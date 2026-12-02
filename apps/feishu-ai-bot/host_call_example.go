@@ -3,34 +3,9 @@ package main
 // Example usage of unified host call API
 // These functions demonstrate how to use the new JSON-based host capabilities
 
-// Example: Read a file from storage
-func exampleReadFile() {
-	hostCallAsync("fs.read", map[string]interface{}{
-		"nodeId": "local",
-		"path":   "/data/config.json",
-	}, func(success bool, data interface{}, err string) {
-		if !success {
-			logMsg("Read file failed: " + err)
-			return
-		}
-		logMsg("File content received")
-	})
-}
-
-// Example: Write a file to storage
-func exampleWriteFile() {
-	hostCallAsync("fs.write", map[string]interface{}{
-		"nodeId":  "local",
-		"path":    "/data/output.txt",
-		"content": "Hello from WASM!",
-	}, func(success bool, data interface{}, err string) {
-		if !success {
-			logMsg("Write file failed: " + err)
-			return
-		}
-		logMsg("File written successfully")
-	})
-}
+// Example: Read a file via HTTP API (/api/fs/:node_id/download with API token)
+// File byte-stream I/O uses HTTP GET /api/fs/:node_id/download (with Range support)
+// and HTTP PUT /api/fs/:node_id/raw rather than JSON-RPC WS calls.
 
 // Example: List directory
 func exampleListDir() {

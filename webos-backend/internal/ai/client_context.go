@@ -3,7 +3,10 @@
 // AI center reads the active client's context when building the system prompt.
 package ai
 
-import "sync"
+import (
+	"strings"
+	"sync"
+)
 
 // ClientContext describes a connected client's identity and preferences.
 type ClientContext struct {
@@ -50,10 +53,21 @@ func UnregisterClientContext(id string) {
 }
 
 // GetClientContext returns the client context for the given ID, or nil.
+// For user-scoped web sink IDs ("user:<username>"), it falls back to the "web" context if not explicitly registered.
 func GetClientContext(id string) *ClientContext {
 	clientRegistry.mu.RLock()
 	defer clientRegistry.mu.RUnlock()
-	return clientRegistry.clients[id]
+	if cc, ok := clientRegistry.clients[id]; ok {
+		return cc
+	}
+	if strings.HasPrefix(id, "user:") {
+		if webCC, ok := clientRegistry.clients["web"]; ok {
+			cp := *webCC
+			cp.ID = id
+			return &cp
+		}
+	}
+	return nil
 }
 
 // ListClientContexts returns all registered client contexts.

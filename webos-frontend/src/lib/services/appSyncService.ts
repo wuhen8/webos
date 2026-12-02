@@ -48,22 +48,22 @@ export async function syncInstalledApps(): Promise<void> {
       const dynId = 'dyn_' + app.id
       const manifest = app.manifest || {}
 
-      const isSideload = app.appType === 'sideload'
-      const hasWasm = !!manifest.wasmModule
+      const isSideloadOrBinary = app.appType === 'sideload' || app.appType === 'binary'
+      const hasExec = !!(manifest.exec || (manifest.binaries && Object.keys(manifest.binaries).length > 0))
       const isBackground = !!manifest.background
-      const isBackgroundOnly = isSideload && (isBackground || (hasWasm && !staticManifests[app.id]?.name))
+      const isBackgroundOnly = isSideloadOrBinary && (isBackground || ((app.appType === 'binary' || hasExec) && !staticManifests[app.id]?.name))
 
       let webviewUrl: string | undefined
       if (app.appType === 'docker' && manifest.accessMode === 'webview' && manifest.accessUrl) {
         webviewUrl = `http://${getHostname()}:${manifest.accessUrl}`
       }
 
-      const iconName = isSideload && manifest.icon ? manifest.icon : 'PackageOpen'
+      const iconName = isSideloadOrBinary && manifest.icon ? manifest.icon : 'PackageOpen'
 
       let fileAssociations: FileAssociation[] | undefined
       let openFile: AppConfig['openFile'] | undefined
 
-      if (isSideload) {
+      if (isSideloadOrBinary) {
         const diskManifest = staticManifests[app.id]
         if (diskManifest?.fileAssociations?.length) {
           fileAssociations = diskManifest.fileAssociations
@@ -101,12 +101,12 @@ export async function syncInstalledApps(): Promise<void> {
         name: manifest.name || app.id,
         icon: iconName,
         ...(webviewUrl && { url: webviewUrl }),
-        ...(isSideload && {
+        ...(isSideloadOrBinary && {
           windowType: 'static-app',
           defaultAppData: () => ({ staticAppId: app.id }),
         }),
-        gradient: isSideload ? 'from-blue-400 to-blue-600' : 'from-emerald-400 to-emerald-600',
-        shadow: isSideload ? 'shadow-blue-500/30' : 'shadow-emerald-500/30',
+        gradient: isSideloadOrBinary ? 'from-blue-400 to-blue-600' : 'from-emerald-400 to-emerald-600',
+        shadow: isSideloadOrBinary ? 'shadow-blue-500/30' : 'shadow-emerald-500/30',
         defaultSize: { width: 900, height: 600 },
         singleton: !fileAssociations,
         showInDock: false,

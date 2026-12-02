@@ -3,7 +3,7 @@
  * Single source of truth for all three transports:
  * - WebSocket (main frontend)
  * - HTTP (auth, file upload/download)
- * - SDK bridge (static apps / wasm apps)
+ * - SDK bridge (static apps)
  */
 
 export const JSONRPC_VERSION = '2.0'

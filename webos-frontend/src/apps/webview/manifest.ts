@@ -16,7 +16,7 @@ export const manifest: AppConfig = {
   fileAssociations: [
     {
       extensions: ['.html', '.htm'],
-      label: i18n.t('apps.webview.fileAssociation'),
+      label: 'i18n:apps.webview.fileAssociation',
       icon: 'Globe',
     },
   ],

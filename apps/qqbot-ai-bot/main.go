@@ -99,23 +99,31 @@ func setCurrentConversationID(routeKey, convID string) {
 	kvSet(qqConversationKVKey(routeKey), convID)
 }
 
+func clearCurrentConversationID(routeKey string) {
+	routeKey = strings.TrimSpace(routeKey)
+	if routeKey == "" {
+		return
+	}
+	if prev := strings.TrimSpace(routeConversations[routeKey]); prev != "" {
+		delete(conversationRoutes, prev)
+	}
+	delete(routeConversations, routeKey)
+	kvSet(qqConversationKVKey(routeKey), "")
+}
+
 func bindActiveRoute(routeKey string) string {
 	activeRouteKey = strings.TrimSpace(routeKey)
 	return getCurrentConversationID(activeRouteKey)
 }
 
-func ensureConversationID(routeKey, userText string) string {
+func ensureConversationID(routeKey string) string {
 	convID := bindActiveRoute(routeKey)
 	if convID != "" {
 		return convID
 	}
-	placeholder := strings.TrimSpace(userText)
-	if placeholder == "" {
-		placeholder = "[QQ 会话初始化]"
-	}
 	resp := request("chat.send", map[string]interface{}{
 		"conversationId": "",
-		"messageContent": placeholder,
+		"messageContent": "[QQ 会话初始化]",
 		"clientId":       "qq-ai-bot",
 	})
 	var result struct {
@@ -139,6 +147,41 @@ func ensureConversationID(routeKey, userText string) string {
 		return convID
 	}
 	return bindActiveRoute(routeKey)
+}
+
+func sendChatToAI(routeKey, convID, messageContent string) {
+	if convID == "" {
+		convID = ensureConversationID(routeKey)
+	}
+	if convID == "" {
+		return
+	}
+	resp := request("chat.send", map[string]interface{}{
+		"conversationId": convID,
+		"messageContent": messageContent,
+		"clientId":       "qq-ai-bot",
+	})
+	var result struct {
+		Accepted       bool   `json:"accepted"`
+		Reason         string `json:"reason"`
+		ConversationID string `json:"conversationId"`
+	}
+	if json.Unmarshal([]byte(resp), &result) == nil {
+		if !result.Accepted && strings.TrimSpace(result.Reason) != "" {
+			logMsg(fmt.Sprintf("ERROR: QQ 发送消息失败 route=%s reason=%s", routeKey, result.Reason))
+		}
+		if newConvID := strings.TrimSpace(result.ConversationID); newConvID != "" && newConvID != convID {
+			setCurrentConversationID(routeKey, newConvID)
+		}
+	}
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "..."
 }
 
 // API 端点
@@ -606,21 +649,11 @@ func handleC2CMessage(data json.RawMessage) {
 		if userText == "" {
 			return
 		}
-		logMsg(fmt.Sprintf("[C2C:%s] %s", userID, userText[:min(len(userText), 100)]))
+		logMsg(fmt.Sprintf("[C2C:%s] %s", userID, truncateRunes(userText, 100)))
 		deltaCount = 0
 		replyBuf.Reset()
 		convID := bindActiveRoute(routeKey)
-		if convID == "" {
-			convID = ensureConversationID(routeKey, userText)
-		}
-		if convID == "" {
-			return
-		}
-		request("chat.send", map[string]interface{}{
-			"conversationId": convID,
-			"messageContent": userText,
-			"clientId":       "qq-ai-bot",
-		})
+		sendChatToAI(routeKey, convID, userText)
 		return
 	}
 
@@ -671,21 +704,11 @@ func handleGroupAtMessage(data json.RawMessage) {
 	}
 
 	routeKey := qqGroupRouteKey(msg.GroupID)
-	logMsg(fmt.Sprintf("[GROUP:%s] %s: %s", msg.GroupID, msg.Author.ID, userText[:min(len(userText), 50)]))
+	logMsg(fmt.Sprintf("[GROUP:%s] %s: %s", msg.GroupID, msg.Author.ID, truncateRunes(userText, 50)))
 	deltaCount = 0
 	replyBuf.Reset()
 	convID := bindActiveRoute(routeKey)
-	if convID == "" {
-		convID = ensureConversationID(routeKey, userText)
-	}
-	if convID == "" {
-		return
-	}
-	request("chat.send", map[string]interface{}{
-		"conversationId": convID,
-		"messageContent": userText,
-		"clientId":       "qq-ai-bot",
-	})
+	sendChatToAI(routeKey, convID, userText)
 }
 
 // handleChannelMessage 处理频道消息
@@ -712,21 +735,11 @@ func handleChannelMessage(data json.RawMessage) {
 	}
 
 	routeKey := qqChannelRouteKey(msg.ChannelID)
-	logMsg(fmt.Sprintf("[CHANNEL:%s] %s: %s", msg.ChannelID, msg.Author.ID, userText[:min(len(userText), 50)]))
+	logMsg(fmt.Sprintf("[CHANNEL:%s] %s: %s", msg.ChannelID, msg.Author.ID, truncateRunes(userText, 50)))
 	deltaCount = 0
 	replyBuf.Reset()
 	convID := bindActiveRoute(routeKey)
-	if convID == "" {
-		convID = ensureConversationID(routeKey, userText)
-	}
-	if convID == "" {
-		return
-	}
-	request("chat.send", map[string]interface{}{
-		"conversationId": convID,
-		"messageContent": userText,
-		"clientId":       "qq-ai-bot",
-	})
+	sendChatToAI(routeKey, convID, userText)
 }
 
 func conversationRouteKey(convID string) string {
@@ -809,6 +822,9 @@ func onChatError(data json.RawMessage) {
 		setCurrentConversationID(routeKey, d.ConversationID)
 	}
 	replyBuf.Reset()
+	if strings.Contains(d.Error, "对话不存在") {
+		clearCurrentConversationID(routeKey)
+	}
 	sendQQReply(routeKey, "AI 错误: "+d.Error)
 }
 
@@ -828,7 +844,7 @@ func onCommandResult(data json.RawMessage) {
 	if routeKey == "" && strings.TrimSpace(d.TargetConversationID) != "" {
 		routeKey = lookupConversationRouteKey(d.TargetConversationID)
 	}
-	if routeKey == "" && d.SwitchConversation && d.RoutePolicy == "directed" && d.OwnerClientID == currentAppID {
+	if routeKey == "" && d.RoutePolicy == "directed" && d.OwnerClientID == currentAppID {
 		routeKey = strings.TrimSpace(activeRouteKey)
 	}
 	if routeKey == "" {
@@ -1138,20 +1154,10 @@ func sendTextToAI(pd *PendingDownload) {
 		convID = strings.TrimSpace(pd.ConvID)
 		setCurrentConversationID(routeKey, convID)
 	}
-	if convID == "" {
-		convID = ensureConversationID(routeKey, userText)
-	}
-	if convID == "" {
-		return
-	}
-	logMsg(fmt.Sprintf("[%s] %s", routeKey, userText[:min(len(userText), 100)]))
+	logMsg(fmt.Sprintf("[%s] %s", routeKey, truncateRunes(userText, 100)))
 	deltaCount = 0
 	replyBuf.Reset()
-	request("chat.send", map[string]interface{}{
-		"conversationId": convID,
-		"messageContent": userText,
-		"clientId":       "qq-ai-bot",
-	})
+	sendChatToAI(routeKey, convID, userText)
 }
 
 func stripQQAtMention(text string) string {

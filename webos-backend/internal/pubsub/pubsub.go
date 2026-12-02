@@ -1,7 +1,7 @@
 // Package pubsub provides a protocol-agnostic publish/subscribe engine.
 //
 // Channels are registered with a fetch function and a push mode (poll or event).
-// Transport adapters (WebSocket, wasm, gRPC, …) subscribe Sink implementations
+// Transport adapters (WebSocket, HTTP, …) subscribe Sink implementations
 // and receive data pushes without the engine knowing anything about the protocol.
 package pubsub
 

@@ -108,10 +108,7 @@ func (sc *defaultSystemContext) Snapshot() SystemSnapshot {
 	var queue []QueueItem
 	if rows, err := database.ListPendingAIQueue(); err == nil {
 		for _, r := range rows {
-			t := r.Content
-			if len(t) > 100 {
-				t = t[:100] + "..."
-			}
+			t := truncateUTF8(r.Content, 100)
 			queue = append(queue, QueueItem{ID: r.ID, ConvID: r.ConvID, Text: t})
 		}
 	}

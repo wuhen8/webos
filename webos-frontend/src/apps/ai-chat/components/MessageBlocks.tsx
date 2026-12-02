@@ -125,6 +125,20 @@ export function ToolCallBlock({ call, result, shellOutput }: { call: ToolCall; r
       argsSummary = args.command || ''
     } else if (call.function.name === 'execute_code') {
       argsSummary = `${args.language || ''}`
+    } else if (call.function.name === 'string_search') {
+      argsSummary = args.pattern ? `${args.pattern} (${args.path || ''})` : (args.path || '')
+    } else if (call.function.name === 'activate_skill') {
+      argsSummary = args.skill_name || ''
+    } else if (call.function.name === 'search_skills') {
+      argsSummary = args.keyword || ''
+    } else if (call.function.name === 'system_manage') {
+      argsSummary = args.command ? `/${args.command}${args.args ? ' ' + args.args : ''}` : ''
+    } else if (call.function.name === 'submit_background_task') {
+      argsSummary = args.title || args.command || ''
+    } else if (call.function.name === 'manage_scheduled_jobs') {
+      argsSummary = args.name ? `${args.action || ''} ${args.name}` : (args.action || '')
+    } else if (call.function.name === 'query_tasks') {
+      argsSummary = args.task_id ? `${args.action || ''} ${args.task_id}` : (args.action || '')
     } else {
       argsSummary = args.path || ''
     }

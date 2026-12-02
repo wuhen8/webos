@@ -35,14 +35,15 @@ export const manifest: AppConfig = {
         { id: 'service-disable', label: i18n.t('apps.taskManager.serviceMenu.disable'), icon: 'XCircle', action: 'service.disable', variant: 'danger' },
       ],
     },
-    wasm: {
-      id: 'wasm',
+    daemon: {
+      id: 'daemon',
       items: [
-        { id: 'wasm-start', label: i18n.t('apps.taskManager.wasmMenu.start'), icon: 'Play', action: 'wasm.start' },
-        { id: 'wasm-stop', label: i18n.t('apps.taskManager.wasmMenu.stop'), icon: 'Square', action: 'wasm.stop' },
-        { id: 'wasm-restart', label: i18n.t('apps.taskManager.wasmMenu.restart'), icon: 'RotateCcw', action: 'wasm.restart', dividerAfter: true },
-        { id: 'wasm-enable-autostart', label: i18n.t('apps.taskManager.wasmMenu.enableAutostart'), icon: 'CheckCircle', action: 'wasm.enableAutostart' },
-        { id: 'wasm-disable-autostart', label: i18n.t('apps.taskManager.wasmMenu.disableAutostart'), icon: 'XCircle', action: 'wasm.disableAutostart', variant: 'danger' },
+        { id: 'daemon-start', label: i18n.t('apps.taskManager.daemonMenu.start'), icon: 'Play', action: 'proc.start' },
+        { id: 'daemon-stop', label: i18n.t('apps.taskManager.daemonMenu.stop'), icon: 'Square', action: 'proc.stop' },
+        { id: 'daemon-restart', label: i18n.t('apps.taskManager.daemonMenu.restart'), icon: 'RotateCcw', action: 'proc.restart' },
+        { id: 'daemon-logs', label: i18n.t('apps.taskManager.daemonMenu.logs'), icon: 'FileText', action: 'proc.logs', dividerAfter: true },
+        { id: 'daemon-enable', label: i18n.t('apps.taskManager.daemonMenu.enableAutostart'), icon: 'CheckCircle', action: 'proc.enable' },
+        { id: 'daemon-disable', label: i18n.t('apps.taskManager.daemonMenu.disableAutostart'), icon: 'XCircle', action: 'proc.disable', variant: 'danger' },
       ],
     },
   },

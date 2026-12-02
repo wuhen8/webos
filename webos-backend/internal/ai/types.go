@@ -7,6 +7,7 @@ type ChatMessage struct {
 	Content    interface{} `json:"content,omitempty"`
 	ToolCalls  []ToolCall  `json:"tool_calls,omitempty"`
 	ToolCallID string      `json:"tool_call_id,omitempty"`
+	IsError    bool        `json:"-"` // internal flag for tool error status (used by Anthropic converter)
 }
 
 // ContentPart represents one part of a multimodal content array.
@@ -92,6 +93,12 @@ type TokenUsage struct {
 	ResponseTokens int  `json:"responseTokens"` // 本轮回复 token 数
 	ContextPercent int  `json:"contextPercent"` // 上下文占窗口百分比
 	Compressed     bool `json:"compressed"`     // 是否触发了上下文压缩
+}
+
+// StreamUsage holds provider-reported token counts from an SSE stream.
+type StreamUsage struct {
+	InputTokens  int
+	OutputTokens int
 }
 
 // ToolCallPending is a lightweight notification sent as soon as the LLM

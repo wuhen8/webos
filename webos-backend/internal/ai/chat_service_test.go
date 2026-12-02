@@ -166,3 +166,57 @@ func TestChatServiceIsChatActiveUsesExecutorAndPendingQueue(t *testing.T) {
 		t.Fatal("conv-idle should be inactive")
 	}
 }
+
+func TestChatServiceSlashCommandOnEmptyConvDoesNotCreateConversation(t *testing.T) {
+	setupAIChatTestDB(t)
+
+	svc := NewService(nil)
+	executor := NewAIExecutor(svc)
+	chatSvc := NewChatService(executor, svc)
+
+	res := chatSvc.SendMessage("", "/help", "client-1", "", "")
+	if !res.Accepted {
+		t.Fatalf("expected Accepted=true, got %+v", res)
+	}
+	if res.ConversationID != "" {
+		t.Fatalf("expected empty ConversationID for slash command, got %q", res.ConversationID)
+	}
+	convs, err := database.ListConversations()
+	if err != nil {
+		t.Fatalf("ListConversations failed: %v", err)
+	}
+	if len(convs) != 0 {
+		t.Fatalf("expected 0 conversations created for /help, got %d", len(convs))
+	}
+}
+
+func TestChatServiceStaleConversationIDAutoRecreatesConversation(t *testing.T) {
+	setupAIChatTestDB(t)
+	if err := database.SetPreference("ai_config", `{"providers":[{"id":"provider-1","name":"Provider 1","baseUrl":"https://example.com","apiKey":"test-key","models":["model-1"]}]}`); err != nil {
+		t.Fatalf("SetPreference failed: %v", err)
+	}
+
+	svc := NewService(nil)
+	executor := NewAIExecutor(svc)
+	chatSvc := NewChatService(executor, svc)
+
+	res := chatSvc.SendMessage("deleted-conv-id", "你好", "weixin-ai-bot", "", "")
+	if !res.Accepted {
+		t.Fatalf("expected Accepted=true, got %+v", res)
+	}
+	if res.ConversationID == "" || res.ConversationID == "deleted-conv-id" {
+		t.Fatalf("expected new conversation ID, got %q", res.ConversationID)
+	}
+	conv, err := database.GetConversation(res.ConversationID)
+	if err != nil || conv == nil {
+		t.Fatalf("expected new conversation %q in DB, err=%v", res.ConversationID, err)
+	}
+
+	cmdRes := chatSvc.SendMessage("deleted-conv-id", "/help", "weixin-ai-bot", "", "")
+	if !cmdRes.Accepted {
+		t.Fatalf("expected Accepted=true for slash command, got %+v", cmdRes)
+	}
+	if cmdRes.ConversationID != "" {
+		t.Fatalf("expected cleared stale ConversationID for slash command, got %q", cmdRes.ConversationID)
+	}
+}

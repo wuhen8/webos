@@ -45,6 +45,7 @@ export function QuickLookModal({ file, onClose, onNext, onPrev, onOpenWithDefaul
     }
 
     let isMounted = true
+    const ac = new AbortController()
     setLoading(true)
     setMediaUrl(null)
     setTextContent(null)
@@ -64,10 +65,10 @@ export function QuickLookModal({ file, onClose, onNext, onPrev, onOpenWithDefaul
           }
         })
     } else if (isText) {
-      fsService.read('local_1', file.path)
-        .then((res) => {
+      fsService.readText('local_1', file.path, { limit: 1024 * 1024, signal: ac.signal })
+        .then((content) => {
           if (isMounted) {
-            setTextContent(res.content)
+            setTextContent(content)
             setLoading(false)
           }
         })
@@ -83,6 +84,7 @@ export function QuickLookModal({ file, onClose, onNext, onPrev, onOpenWithDefaul
 
     return () => {
       isMounted = false
+      ac.abort()
     }
   }, [file, isImage, isVideo, isAudio, isText])
 

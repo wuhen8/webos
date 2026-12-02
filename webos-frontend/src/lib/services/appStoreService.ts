@@ -63,6 +63,10 @@ export const appStoreService = {
     return wsRequest('appstore.stop', { appId })
   },
 
+  restart(appId: string): Promise<void> {
+    return wsRequest('appstore.restart', { appId })
+  },
+
   update(appId: string): Promise<void> {
     return wsRequest('appstore.update', { appId })
   },

@@ -1,6 +1,66 @@
-import { fsApi } from '@/lib/storageApi'
+import { fsService } from '@/lib/services'
 import i18n from '@/i18n'
 import type { AppConfig, EditorTab } from '@/types'
+import { decodeRawChunk, rawChunkFromReadResult, setRawChunkCache } from './rangeUtils'
+
+const LARGE_FILE_THRESHOLD = 8 * 1024 * 1024 // 8MB threshold for editable vs paged read-only mode
+const LARGE_FILE_PAGE_SIZE = 256 * 1024     // 256KB per page for smooth DOM line rendering
+
+function buildReadOnlyRangeTab(
+  nodeId: string,
+  file: any,
+  res: Awaited<ReturnType<typeof fsService.read>>,
+): EditorTab {
+  const raw = rawChunkFromReadResult(res, { trimTail: true, fallbackTotalSize: file.size ?? res.totalSize ?? 0 })
+  setRawChunkCache(nodeId, file.path, raw)
+  const decoded = decodeRawChunk(raw)
+  return {
+    file,
+    content: decoded.content,
+    isModified: false,
+    readOnly: true,
+    charset: decoded.charset,
+    rangeState: {
+      offset: decoded.offset,
+      limit: LARGE_FILE_PAGE_SIZE,
+      nextOffset: decoded.nextOffset,
+      totalSize: decoded.totalSize,
+      eof: decoded.eof,
+      historyOffsets: [],
+    },
+  }
+}
+
+async function readEditorTabData(nodeId: string, file: any): Promise<EditorTab> {
+  if ((file.size || 0) > LARGE_FILE_THRESHOLD) {
+    const res = await fsService.read(nodeId, file.path, {
+      offset: 0,
+      limit: LARGE_FILE_PAGE_SIZE,
+    })
+    return buildReadOnlyRangeTab(nodeId, file, res)
+  }
+
+  const res = await fsService.read(nodeId, file.path)
+  if (res.data.byteLength > LARGE_FILE_THRESHOLD) {
+    return buildReadOnlyRangeTab(nodeId, file, {
+      ...res,
+      data: res.data.subarray(0, LARGE_FILE_PAGE_SIZE),
+      nextOffset: LARGE_FILE_PAGE_SIZE,
+      eof: false,
+    })
+  }
+
+  const raw = rawChunkFromReadResult(res, { fallbackTotalSize: file.size ?? res.totalSize ?? 0 })
+  setRawChunkCache(nodeId, file.path, raw)
+  const decoded = decodeRawChunk(raw)
+  return {
+    file,
+    content: decoded.content,
+    isModified: false,
+    readOnly: false,
+    charset: decoded.charset,
+  }
+}
 
 export const manifest: AppConfig = {
   id: 'editor',
@@ -48,16 +108,6 @@ export const manifest: AppConfig = {
   ],
   openFile: async (file, ctx) => {
     const nodeId = file.nodeId || 'local_1'
-    const MAX_EDIT_SIZE = 16 * 1024 * 1024
-    if (file.size > MAX_EDIT_SIZE) {
-      return {
-        ok: false,
-        message: i18n.t('apps.editor.manifest.fileTooLarge', {
-          size: (file.size / 1024 / 1024).toFixed(1),
-          maxSize: 16,
-        }),
-      }
-    }
 
     // Check for existing editor window
     const existing = ctx.findWindow(w => w.type === 'editor')
@@ -80,14 +130,13 @@ export const manifest: AppConfig = {
 
       // Add new tab to existing window
       try {
-        const data = await fsApi.read(nodeId, file.path)
-        const newTab: EditorTab = { file, content: data.content, isModified: false }
+        const newTab = await readEditorTabData(nodeId, file)
         const newTabs = [...tabs, newTab]
         ctx.updateAppData(existing.id, {
           tabs: newTabs,
           activeTabIndex: newTabs.length - 1,
           file,
-          content: data.content,
+          content: newTab.content,
         })
         ctx.updateWindowTitle(existing.id, i18n.t('apps.editor.store.titleMultiple', { count: newTabs.length }))
         ctx.activateWindow(existing.id)
@@ -99,13 +148,13 @@ export const manifest: AppConfig = {
 
     // No existing editor — create new window
     try {
-      const data = await fsApi.read(nodeId, file.path)
+      const firstTab = await readEditorTabData(nodeId, file)
       ctx.createWindow({
         type: 'editor',
         title: file.name,
         appData: {
-          file, content: data.content, isModified: false,
-          tabs: [{ file, content: data.content, isModified: false }],
+          file, content: firstTab.content, isModified: false,
+          tabs: [firstTab],
           activeTabIndex: 0,
         },
       })

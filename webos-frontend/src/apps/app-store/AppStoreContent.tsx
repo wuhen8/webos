@@ -7,6 +7,8 @@ import {
   Play,
   Square,
   RefreshCw,
+  RotateCw,
+  FileText,
   PackageOpen,
   ExternalLink,
   ChevronLeft,
@@ -21,8 +23,21 @@ import {
   ChevronUp,
 } from "lucide-react"
 import { appStoreService } from "@/lib/services/appStoreService"
-import { syncInstalledApps } from "@/config/appRegistry"
+import { syncInstalledApps, resolveIcon } from "@/config/appRegistry"
 import { toast } from "@/hooks/use-toast"
+import { ProcLogsModal } from "@/components/ProcLogsModal"
+
+function renderAppIcon(icon: string | undefined, boxClass: string, iconClass: string, gradientClass: string) {
+  if (icon && (/^(https?:\/\/|\/|data:)/i.test(icon))) {
+    return <img src={icon} alt="" className={`${boxClass} shadow-sm flex-shrink-0`} />
+  }
+  const IconComp = icon ? resolveIcon(icon) : PackageOpen
+  return (
+    <div className={`${boxClass} bg-gradient-to-br ${gradientClass} flex items-center justify-center flex-shrink-0 shadow-sm`}>
+      <IconComp className={`${iconClass} text-white`} />
+    </div>
+  )
+}
 
 interface CatalogApp {
   id: string
@@ -63,9 +78,10 @@ interface InstalledApp {
     accessMode?: string
     accessUrl?: string
     composeTemplate?: string
-    wasmModule?: string
+    exec?: string
+    binaries?: Record<string, string>
+    restartPolicy?: string
     background?: boolean
-    pollInterval?: number
     permissions?: string[]
     fileAssociations?: any[]
     defaultSize?: { width: number; height: number }
@@ -93,6 +109,7 @@ export default function AppStoreContent() {
   const [editingConfigApp, setEditingConfigApp] = useState<string | null>(null)
   const [editConfigValues, setEditConfigValues] = useState<Record<string, any>>({})
   const [savingConfig, setSavingConfig] = useState(false)
+  const [logsAppId, setLogsAppId] = useState<string | null>(null)
 
   // Load data
   const loadCatalog = useCallback(async (refresh = false) => {
@@ -203,6 +220,16 @@ export default function AppStoreContent() {
     }
   }
 
+  const handleRestart = async (appId: string) => {
+    try {
+      await appStoreService.restart(appId)
+      toast({ title: t('apps.appStore.feedback.restarted') })
+      loadInstalled()
+    } catch (e: any) {
+      toast({ title: t('apps.appStore.feedback.restartFailed'), description: e.message, variant: 'destructive' })
+    }
+  }
+
   const handleUpdate = async (appId: string) => {
     try {
       await appStoreService.update(appId)
@@ -268,8 +295,14 @@ export default function AppStoreContent() {
   const appTypeLabel = (type: string) => {
     if (type === 'docker') return 'Docker'
     if (type === 'shell') return 'Shell'
+    if (type === 'binary') return t('apps.appStore.common.binaryApp')
     return t('apps.appStore.common.sideloadApp')
   }
+
+  const hasExecutable = (app: InstalledApp) =>
+    app.appType === 'binary' ||
+    !!app.manifest?.exec ||
+    !!(app.manifest?.binaries && Object.keys(app.manifest.binaries).length > 0)
 
   const navItems = [
     { id: 'discover' as NavSection, label: t('apps.appStore.nav.discover'), icon: PackageOpen, color: 'bg-violet-500' },
@@ -379,13 +412,7 @@ export default function AppStoreContent() {
                       className="bg-white/80 rounded-xl border border-black/[0.06] p-4 cursor-pointer hover:shadow-md transition-shadow"
                     >
                       <div className="flex items-start gap-3">
-                        {app.icon ? (
-                          <img src={app.icon} alt="" className="w-10 h-10 rounded-xl shadow-sm flex-shrink-0" />
-                        ) : (
-                          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-violet-400 to-violet-600 flex items-center justify-center flex-shrink-0">
-                            <PackageOpen className="w-5 h-5 text-white" />
-                          </div>
-                        )}
+                        {renderAppIcon(app.icon, 'w-10 h-10 rounded-xl', 'w-5 h-5', 'from-violet-400 to-violet-600')}
                         <div className="flex-1 min-w-0">
                           <div className="text-[0.8125rem] font-medium text-gray-900 truncate">{app.name}</div>
                           <div className="text-[0.6875rem] text-gray-400 mt-0.5">{app.category}</div>
@@ -432,13 +459,7 @@ export default function AppStoreContent() {
 
             <div className="bg-white/80 rounded-xl border border-black/[0.06] p-6">
               <div className="flex items-start gap-4 mb-5">
-                {selectedApp.icon ? (
-                  <img src={selectedApp.icon} alt="" className="w-16 h-16 rounded-2xl shadow-md" />
-                ) : (
-                  <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-violet-400 to-violet-600 flex items-center justify-center shadow-md">
-                    <PackageOpen className="w-8 h-8 text-white" />
-                  </div>
-                )}
+                {renderAppIcon(selectedApp.icon, 'w-16 h-16 rounded-2xl', 'w-8 h-8', 'from-violet-400 to-violet-600')}
                 <div className="flex-1">
                   <h2 className="text-lg font-semibold text-gray-900">{selectedApp.name}</h2>
                   <p className="text-[0.8125rem] text-gray-500 mt-1">{selectedApp.description}</p>
@@ -586,13 +607,7 @@ export default function AppStoreContent() {
               {installed.map((app) => (
                 <div key={app.id} className="bg-white/80 rounded-xl border border-black/[0.06] p-4">
                   <div className="flex items-center gap-3">
-                    {app.manifest.icon ? (
-                      <img src={app.manifest.icon} alt="" className="w-10 h-10 rounded-xl shadow-sm flex-shrink-0" />
-                    ) : (
-                      <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-emerald-400 to-emerald-600 flex items-center justify-center flex-shrink-0">
-                        <PackageOpen className="w-5 h-5 text-white" />
-                      </div>
-                    )}
+                    {renderAppIcon(app.manifest.icon, 'w-10 h-10 rounded-xl', 'w-5 h-5', 'from-emerald-400 to-emerald-600')}
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center gap-2">
                         <span className="text-[0.8125rem] font-medium text-gray-900">{app.manifest.name || app.id}</span>
@@ -608,15 +623,23 @@ export default function AppStoreContent() {
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5">
-                      {app.status === 'running' && (app.appType === 'docker' || (app.appType === 'sideload' && app.manifest.wasmModule)) && (
-                        <button
-                          onClick={() => handleStop(app.id)}
-                          className="h-7 px-2.5 rounded-md bg-gray-100 text-[0.75rem] text-gray-600 hover:bg-gray-200 transition-colors flex items-center gap-1"
-                        >
-                          <Square className="w-3 h-3" /> {t('apps.appStore.installed.stop')}
-                        </button>
+                      {app.status === 'running' && (app.appType === 'docker' || hasExecutable(app)) && (
+                        <>
+                          <button
+                            onClick={() => handleStop(app.id)}
+                            className="h-7 px-2.5 rounded-md bg-gray-100 text-[0.75rem] text-gray-600 hover:bg-gray-200 transition-colors flex items-center gap-1"
+                          >
+                            <Square className="w-3 h-3" /> {t('apps.appStore.installed.stop')}
+                          </button>
+                          <button
+                            onClick={() => handleRestart(app.id)}
+                            className="h-7 px-2.5 rounded-md bg-amber-50 text-[0.75rem] text-amber-600 hover:bg-amber-100 transition-colors flex items-center gap-1"
+                          >
+                            <RotateCw className="w-3 h-3" /> {t('apps.appStore.installed.restart')}
+                          </button>
+                        </>
                       )}
-                      {app.status === 'stopped' && (app.appType === 'docker' || (app.appType === 'sideload' && app.manifest.wasmModule)) && (
+                      {(app.status === 'stopped' || app.status === 'error' || app.status === 'failed') && (app.appType === 'docker' || hasExecutable(app)) && (
                         <button
                           onClick={() => handleStart(app.id)}
                           className="h-7 px-2.5 rounded-md bg-emerald-50 text-[0.75rem] text-emerald-600 hover:bg-emerald-100 transition-colors flex items-center gap-1"
@@ -624,7 +647,15 @@ export default function AppStoreContent() {
                           <Play className="w-3 h-3" /> {t('apps.appStore.installed.start')}
                         </button>
                       )}
-                      {(app.appType === 'docker' || app.appType === 'sideload') && (
+                      {hasExecutable(app) && (
+                        <button
+                          onClick={() => setLogsAppId(app.id)}
+                          className="h-7 px-2.5 rounded-md bg-slate-100 text-[0.75rem] text-slate-600 hover:bg-slate-200 transition-colors flex items-center gap-1"
+                        >
+                          <FileText className="w-3 h-3" /> {t('apps.appStore.installed.logs')}
+                        </button>
+                      )}
+                      {(app.appType === 'docker' || app.appType === 'sideload' || app.appType === 'binary') && (
                         <button
                           onClick={() => handleUpdate(app.id)}
                           className="h-7 px-2.5 rounded-md bg-blue-50 text-[0.75rem] text-blue-600 hover:bg-blue-100 transition-colors flex items-center gap-1"
@@ -704,6 +735,7 @@ export default function AppStoreContent() {
         )}
 
       </div>
+      {logsAppId && <ProcLogsModal appId={logsAppId} onClose={() => setLogsAppId(null)} />}
     </div>
   )
 }
@@ -970,7 +1002,24 @@ function UploadSection({ onUploaded }: { onUploaded: () => void }) {
       if (!resp.ok) {
         throw new Error(data.error || t('apps.appStore.upload.uploadFailed'))
       }
-      toast({ title: t('apps.appStore.feedback.installSucceeded'), description: t('apps.appStore.feedback.appInstalled', { name: data.app?.name || t('apps.appStore.common.app') }) })
+      const appName = data.app?.name || t('apps.appStore.common.app')
+      if (data.startError) {
+        toast({
+          title: t('apps.appStore.feedback.installSucceeded'),
+          description: t('apps.appStore.upload.startErrorNotice', { name: appName, error: data.startError }),
+          variant: 'destructive',
+        })
+      } else if (data.started) {
+        toast({
+          title: t('apps.appStore.feedback.installSucceeded'),
+          description: t('apps.appStore.upload.startedNotice', { name: appName }),
+        })
+      } else {
+        toast({
+          title: t('apps.appStore.feedback.installSucceeded'),
+          description: t('apps.appStore.feedback.appInstalled', { name: appName }),
+        })
+      }
       onUploaded()
     } catch (e: any) {
       toast({ title: t('apps.appStore.feedback.installFailed'), description: e.message, variant: 'destructive' })
@@ -1030,9 +1079,9 @@ function UploadSection({ onUploaded }: { onUploaded: () => void }) {
       <div className="mt-5 bg-white/80 rounded-xl border border-black/[0.06] p-4">
         <h3 className="text-[0.8125rem] font-medium text-gray-700 mb-2">{t('apps.appStore.upload.requirementsTitle')}</h3>
         <ul className="text-[0.6875rem] text-gray-500 space-y-1 list-disc list-inside">
-          <li>{t('apps.appStore.upload.requirementManifestAndIndex')} <code className="bg-gray-100 px-1 rounded">manifest.json</code> {t('apps.appStore.upload.requirementAnd')} <code className="bg-gray-100 px-1 rounded">index.html</code></li>
+          <li>{t('apps.appStore.upload.requirementManifestAndIndex')}</li>
           <li>{t('apps.appStore.upload.requirementManifestFields')}</li>
-          <li>{t('apps.appStore.upload.requirementSdkPrefix')} <code className="bg-gray-100 px-1 rounded">/webos-sdk.js</code> {t('apps.appStore.upload.requirementSdkSuffix')}</li>
+          <li>{t('apps.appStore.upload.requirementSdkPrefix')} <code className="bg-gray-100 px-1 rounded">WEBOS_WS_URL</code> / <code className="bg-gray-100 px-1 rounded">WEBOS_API_TOKEN</code> / <code className="bg-gray-100 px-1 rounded">WEBOS_DATA_DIR</code> {t('apps.appStore.upload.requirementSdkSuffix')}</li>
           <li>{t('apps.appStore.upload.requirementAppId')}</li>
         </ul>
       </div>
@@ -1044,14 +1093,22 @@ function StatusBadge({ status }: { status: string }) {
   const { t } = useTranslation()
   const styles: Record<string, string> = {
     running: 'bg-emerald-100 text-emerald-700',
+    starting: 'bg-blue-100 text-blue-600',
+    restarting: 'bg-amber-100 text-amber-700',
+    stopping: 'bg-orange-100 text-orange-700',
     stopped: 'bg-gray-100 text-gray-500',
     installing: 'bg-blue-100 text-blue-600',
+    failed: 'bg-red-100 text-red-600',
     error: 'bg-red-100 text-red-600',
   }
   const labels: Record<string, string> = {
     running: t('apps.appStore.status.running'),
+    starting: t('apps.appStore.status.starting'),
+    restarting: t('apps.appStore.status.restarting'),
+    stopping: t('apps.appStore.status.stopping'),
     stopped: t('apps.appStore.status.stopped'),
     installing: t('apps.appStore.status.installing'),
+    failed: t('apps.appStore.status.failed'),
     error: t('apps.appStore.status.error'),
   }
   return (

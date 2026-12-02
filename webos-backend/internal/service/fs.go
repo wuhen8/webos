@@ -211,6 +211,38 @@ func (s *FileService) Read(nodeID, path string) ([]byte, error) {
 	return driver.Read(path)
 }
 
+type byteCounterReader struct {
+	r     io.Reader
+	count int64
+}
+
+func (b *byteCounterReader) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	b.count += int64(n)
+	return n, err
+}
+
+// WriteStream streams raw bytes to a file and updates the search index.
+func (s *FileService) WriteStream(nodeID, path string, r io.Reader, size int64) (int64, error) {
+	driver, err := storage.GetDriver(nodeID)
+	if err != nil {
+		return 0, err
+	}
+
+	cr := &byteCounterReader{r: r}
+	if err := driver.WriteStream(path, cr, size, nil); err != nil {
+		return 0, err
+	}
+
+	written := cr.count
+	normalizedPath := storage.NormalizePath(path)
+	IndexAdd(nodeID, storage.FileInfo{
+		Name: filepath.Base(path), Path: normalizedPath, IsDir: false,
+		Size: written, Extension: filepath.Ext(path), ModifiedTime: time.Now(),
+	})
+	return written, nil
+}
+
 // Write writes content to a file
 func (s *FileService) Write(nodeID, path string, content []byte) error {
 	driver, err := storage.GetDriver(nodeID)

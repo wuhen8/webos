@@ -18,9 +18,46 @@
 .monaco-host .tb-btn:hover { background: #3c3c3c; }
 .monaco-host .tb-btn:active { background: #505050; }
 .monaco-host .tb-btn.active { background: #37373d; color: #ffffff; }
+.monaco-host .tb-btn:disabled { opacity: 0.35; cursor: not-allowed; pointer-events: none; }
 .monaco-host .tb-btn svg { width: 16px; height: 16px; fill: currentColor; }
 .monaco-host .tb-sep { width: 1px; height: 18px; background: #3c3c3c; margin: 0 4px; }
 .monaco-host .tb-info { padding: 0 6px; font-size: 12px; color: #858585; white-space: nowrap; }
+.monaco-host .tb-select {
+  height: 22px; padding: 0 6px; font-size: 11px; color: #cccccc;
+  background: #2d2d30; border: 1px solid #3c3c3c; border-radius: 3px; cursor: pointer;
+}
+.monaco-host .tb-select:focus { outline: none; border-color: #007acc; }
+.monaco-host .tb-select:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* Read-only large file paging bar */
+.monaco-host .readonly-bar {
+  min-height: 32px;
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+  background: #2b261c; border-bottom: 1px solid #4a3d20;
+  padding: 4px 10px; gap: 8px; font-size: 12px; color: #e6d3a3; user-select: none;
+}
+.monaco-host .ro-left, .monaco-host .ro-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.monaco-host .ro-badge {
+  padding: 1px 6px; border-radius: 3px;
+  background: #5a4215; border: 1px solid #7c5c1e; color: #ffd670;
+  font-size: 11px; font-weight: 600; white-space: nowrap;
+}
+.monaco-host .ro-info { color: #d8c89c; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+.monaco-host .ro-btn {
+  height: 22px; padding: 0 8px; border: 1px solid #4d4d4d; border-radius: 3px;
+  background: #333333; color: #e0e0e0; font-size: 11px; cursor: pointer;
+}
+.monaco-host .ro-btn:hover:not(:disabled) { background: #454545; border-color: #666666; }
+.monaco-host .ro-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.monaco-host .ro-input-group { display: flex; align-items: center; gap: 4px; margin-left: 2px; }
+.monaco-host .ro-input {
+  width: 54px; height: 22px; padding: 0 5px;
+  border: 1px solid #4d4d4d; border-radius: 3px;
+  background: #1e1e1e; color: #e0e0e0; font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.monaco-host .ro-input:focus { outline: none; border-color: #007acc; }
+.monaco-host .ro-unit { color: #b5a67c; font-size: 11px; }
 
 /* Editor */
 .monaco-host .editor-container { flex: 1; overflow: hidden; }

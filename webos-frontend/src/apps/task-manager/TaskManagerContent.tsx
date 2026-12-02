@@ -22,12 +22,13 @@ import {
   Box,
 } from "lucide-react"
 
-import type { SystemOverview, ProcessInfo, ServiceInfo, UnifiedTask, WasmProcInfo, SortField, SortDir, TabType } from "./types"
+import type { SystemOverview, ProcessInfo, ServiceInfo, UnifiedTask, DaemonProcInfo, SortField, SortDir, TabType } from "./types"
 import { OverviewPanel } from "./OverviewPanel"
 import { ProcessPanel } from "./ProcessPanel"
 import { TaskPanel } from "./TaskPanel"
 import { ServicePanel } from "./ServicePanel"
-import { WasmPanel } from "./WasmPanel"
+import { DaemonPanel } from "./DaemonPanel"
+import { ProcLogsModal } from "@/components/ProcLogsModal"
 
 function TaskManagerContent() {
   const { t } = useTranslation()
@@ -39,8 +40,8 @@ function TaskManagerContent() {
   const [searchQuery, setSearchQuery] = useState("")
   const [sortField, setSortField] = useState<SortField>("cpu")
   const [sortDir, setSortDir] = useState<SortDir>("desc")
-  const [wasmSortField, setWasmSortField] = useState<SortField>("appId")
-  const [wasmSortDir, setWasmSortDir] = useState<SortDir>("asc")
+  const [daemonSortField, setDaemonSortField] = useState<SortField>("appId")
+  const [daemonSortDir, setDaemonSortDir] = useState<SortDir>("asc")
   const [autoRefresh, setAutoRefresh] = useState(true)
   const [refreshInterval, setRefreshInterval] = useState(3000)
   const [prevNetwork, setPrevNetwork] = useState<SystemOverview["network"] | null>(null)
@@ -50,12 +51,13 @@ function TaskManagerContent() {
   const [taskTotal, setTaskTotal] = useState(0)
   const [services, setServices] = useState<ServiceInfo[]>([])
   const [serviceTotal, setServiceTotal] = useState(0)
-  const [wasmProcs, setWasmProcs] = useState<WasmProcInfo[]>([])
+  const [daemonProcs, setDaemonProcs] = useState<DaemonProcInfo[]>([])
+  const [logsModalAppId, setLogsModalAppId] = useState<string | null>(null)
 
-  const fetchWasmProcs = useCallback(async () => {
+  const fetchDaemonProcs = useCallback(async () => {
     try {
-      const list = await wsRequest('wasm.list', {})
-      setWasmProcs(list || [])
+      const list = await wsRequest('proc.list', {})
+      setDaemonProcs(list || [])
     } catch {
       // Silent
     }
@@ -104,25 +106,25 @@ function TaskManagerContent() {
     setServiceTotal(data.total || 0)
   }, [])
 
-  const wsChannel = activeTab === "tasks" ? "sub.tasks" : activeTab === "services" ? "sub.services" : activeTab === "wasm" ? "sub.overview" : ("sub." + activeTab) as any
+  const wsChannel = activeTab === "tasks" ? "sub.tasks" : activeTab === "services" ? "sub.services" : activeTab === "daemons" ? "sub.overview" : ("sub." + activeTab) as any
 
   const { connected } = useSystemWebSocket({
     channel: wsChannel,
     interval: refreshInterval,
-    enabled: autoRefresh && activeTab !== "wasm",
+    enabled: autoRefresh && activeTab !== "daemons",
     onOverview: handleOverview,
     onProcesses: handleProcesses,
     onTasks: handleTasks,
     onServices: handleServices,
   })
 
-  // Wasm tab: poll via request/response
+  // Daemons tab: poll via request/response
   useEffect(() => {
-    if (activeTab !== "wasm" || !autoRefresh) return
-    fetchWasmProcs()
-    const timer = setInterval(fetchWasmProcs, refreshInterval)
+    if (activeTab !== "daemons" || !autoRefresh) return
+    fetchDaemonProcs()
+    const timer = setInterval(fetchDaemonProcs, refreshInterval)
     return () => clearInterval(timer)
-  }, [activeTab, autoRefresh, refreshInterval, fetchWasmProcs])
+  }, [activeTab, autoRefresh, refreshInterval, fetchDaemonProcs])
 
   const sendSignal = (pid: number, signal: string) => {
     exec(`kill -${signal} ${pid}`, { background: true, title: t('apps.taskManager.processes.signal.execTitle', { signal, pid }), refreshChannels: ['sub.processes'] })
@@ -193,54 +195,59 @@ function TaskManagerContent() {
     })
   }
 
-  const handleWasmAction = async (appId: string, action: string) => {
+  const handleDaemonAction = async (appId: string, action: string) => {
+    if (action === 'logs') {
+      setLogsModalAppId(appId)
+      return
+    }
     const labelMap: Record<string, string> = {
-      start: t('apps.taskManager.wasmMenu.start'),
-      stop: t('apps.taskManager.wasmMenu.stop'),
-      restart: t('apps.taskManager.wasmMenu.restart'),
-      enableAutostart: t('apps.taskManager.wasmMenu.enableAutostart'),
-      disableAutostart: t('apps.taskManager.wasmMenu.disableAutostart'),
+      start: t('apps.taskManager.daemonMenu.start'),
+      stop: t('apps.taskManager.daemonMenu.stop'),
+      restart: t('apps.taskManager.daemonMenu.restart'),
+      enableAutostart: t('apps.taskManager.daemonMenu.enableAutostart'),
+      disableAutostart: t('apps.taskManager.daemonMenu.disableAutostart'),
     }
     const label = labelMap[action] || action
     try {
       if (action === 'start') {
-        await wsRequest('wasm.start', { appId })
+        await wsRequest('proc.start', { appId })
       } else if (action === 'stop') {
-        await wsRequest('wasm.stop', { appId })
+        await wsRequest('proc.stop', { appId })
       } else if (action === 'restart') {
-        await wsRequest('wasm.restart', { appId })
+        await wsRequest('proc.restart', { appId })
       } else if (action === 'enableAutostart') {
         await appStoreService.setAutostart(appId, true)
       } else if (action === 'disableAutostart') {
         await appStoreService.setAutostart(appId, false)
       }
-      toast({ title: t('common.success'), description: t('apps.taskManager.wasm.actionSuccess', { action: label, appId }) })
-      setTimeout(fetchWasmProcs, 300)
+      toast({ title: t('common.success'), description: t('apps.taskManager.daemons.actionSuccess', { action: label, appId }) })
+      setTimeout(fetchDaemonProcs, 300)
     } catch (e: any) {
-      toast({ title: t('common.error'), description: e?.message || t('apps.taskManager.wasm.actionFailed', { action: label }), variant: "destructive" })
+      toast({ title: t('common.error'), description: e?.message || t('apps.taskManager.daemons.actionFailed', { action: label }), variant: "destructive" })
     }
   }
 
-  const handleWasmContextMenu = (e: React.MouseEvent, appId: string) => {
+  const handleDaemonContextMenu = (e: React.MouseEvent, appId: string) => {
     e.preventDefault()
     e.stopPropagation()
     const ctx: ContextMenuContext = { appId }
     useUIStore.getState().openGlobalMenu({
       x: e.clientX,
       y: e.clientY,
-      config: getContextMenu('taskManager', 'wasm'),
+      config: getContextMenu('taskManager', 'daemon'),
       context: ctx,
       onAction: (action: string) => {
         useUIStore.getState().closeGlobalMenu()
         const actionMap: Record<string, string> = {
-          'wasm.start': 'start',
-          'wasm.stop': 'stop',
-          'wasm.restart': 'restart',
-          'wasm.enableAutostart': 'enableAutostart',
-          'wasm.disableAutostart': 'disableAutostart',
+          'proc.start': 'start',
+          'proc.stop': 'stop',
+          'proc.restart': 'restart',
+          'proc.logs': 'logs',
+          'proc.enable': 'enableAutostart',
+          'proc.disable': 'disableAutostart',
         }
         const cmd = actionMap[action]
-        if (cmd) handleWasmAction(appId, cmd)
+        if (cmd) handleDaemonAction(appId, cmd)
       },
     })
   }
@@ -254,12 +261,12 @@ function TaskManagerContent() {
     }
   }
 
-  const handleWasmSort = (field: SortField) => {
-    if (wasmSortField === field) {
-      setWasmSortDir((d) => (d === "asc" ? "desc" : "asc"))
+  const handleDaemonSort = (field: SortField) => {
+    if (daemonSortField === field) {
+      setDaemonSortDir((d) => (d === "asc" ? "desc" : "asc"))
     } else {
-      setWasmSortField(field)
-      setWasmSortDir("desc")
+      setDaemonSortField(field)
+      setDaemonSortDir("desc")
     }
   }
 
@@ -268,9 +275,9 @@ function TaskManagerContent() {
     return sortDir === "asc" ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />
   }
 
-  const WasmSortIcon = ({ field }: { field: SortField }) => {
-    if (wasmSortField !== field) return <ArrowUpDown className="w-3 h-3 opacity-30" />
-    return wasmSortDir === "asc" ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />
+  const DaemonSortIcon = ({ field }: { field: SortField }) => {
+    if (daemonSortField !== field) return <ArrowUpDown className="w-3 h-3 opacity-30" />
+    return daemonSortDir === "asc" ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />
   }
 
   const filteredProcesses = processes
@@ -292,14 +299,16 @@ function TaskManagerContent() {
       }
     })
 
-  const sortedWasmProcs = [...wasmProcs].sort((a, b) => {
-    const dir = wasmSortDir === "asc" ? 1 : -1
-    switch (wasmSortField) {
+  const sortedDaemonProcs = [...daemonProcs].sort((a, b) => {
+    const dir = daemonSortDir === "asc" ? 1 : -1
+    switch (daemonSortField) {
       case "appId": return a.appId.localeCompare(b.appId) * dir
       case "name": return (a.name || a.appId).localeCompare(b.name || b.appId) * dir
       case "state": return a.state.localeCompare(b.state) * dir
+      case "pid": return ((a.pid || 0) - (b.pid || 0)) * dir
       case "memory": return ((a.memory || 0) - (b.memory || 0)) * dir
-      case "eventCount": return ((a.eventCount || 0) - (b.eventCount || 0)) * dir
+      case "uptimeSec": return ((a.uptimeSec || 0) - (b.uptimeSec || 0)) * dir
+      case "restartCount": return ((a.restartCount || 0) - (b.restartCount || 0)) * dir
       default: return 0
     }
   })
@@ -343,10 +352,10 @@ function TaskManagerContent() {
               {t('apps.taskManager.tabs.tasks')} {taskTotal > 0 && <span className="text-[0.625rem] opacity-60">({taskTotal})</span>}
             </span>
           </button>
-          <button className={tabClass("wasm")} onClick={() => setActiveTab("wasm")}>
+          <button className={tabClass("daemons")} onClick={() => setActiveTab("daemons")}>
             <span className="flex items-center gap-1.5">
               <Box className="w-3.5 h-3.5" />
-              Wasm {wasmProcs.length > 0 && <span className="text-[0.625rem] opacity-60">({wasmProcs.length})</span>}
+              {t('apps.taskManager.tabs.daemons')} {daemonProcs.length > 0 && <span className="text-[0.625rem] opacity-60">({daemonProcs.length})</span>}
             </span>
           </button>
         </div>
@@ -389,14 +398,14 @@ function TaskManagerContent() {
           <TaskPanel tasks={tasks} />
         ) : activeTab === "services" ? (
           <ServicePanel services={services} onContextMenu={handleServiceContextMenu} />
-        ) : activeTab === "wasm" ? (
-          <WasmPanel
-            procs={sortedWasmProcs}
-            onRefresh={fetchWasmProcs}
-            sortField={wasmSortField}
-            handleSort={handleWasmSort}
-            SortIcon={WasmSortIcon}
-            onContextMenu={handleWasmContextMenu}
+        ) : activeTab === "daemons" ? (
+          <DaemonPanel
+            procs={sortedDaemonProcs}
+            onRefresh={fetchDaemonProcs}
+            sortField={daemonSortField}
+            handleSort={handleDaemonSort}
+            SortIcon={DaemonSortIcon}
+            onContextMenu={handleDaemonContextMenu}
           />
         ) : (
           <ProcessPanel
@@ -411,6 +420,7 @@ function TaskManagerContent() {
           />
         )}
       </div>
+      {logsModalAppId && <ProcLogsModal appId={logsModalAppId} onClose={() => setLogsModalAppId(null)} />}
     </div>
   )
 }

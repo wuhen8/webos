@@ -1,6 +1,6 @@
 // Package service — channel registrations.
 // Each channel declares its fetch function and push mode.
-// Transport adapters (ws, wasm, …) never need to know these details.
+// Transport adapters (ws, …) never need to know these details.
 package service
 
 import (

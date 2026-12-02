@@ -51,7 +51,24 @@ type SkillsContext struct {
 	mu           sync.Mutex
 	Activated    map[string]*SkillActivation
 	activOrder   []string // tracks activation order for LRU eviction
-	lastConvID   string   // last conversation ID; cache cleared on change
+}
+
+// RefreshFrom updates SystemPrompt, Catalog, and SkillsDir from a freshly loaded catalog safely.
+func (sc *SkillsContext) RefreshFrom(fresh *SkillsContext) {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	sc.SkillsDir = fresh.SkillsDir
+	sc.SystemPrompt = fresh.SystemPrompt
+	sc.Catalog = fresh.Catalog
+}
+
+// Snapshot returns a concurrency-safe copy of SystemPrompt and Catalog.
+func (sc *SkillsContext) Snapshot() (string, []SkillCatalogEntry) {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	cat := make([]SkillCatalogEntry, len(sc.Catalog))
+	copy(cat, sc.Catalog)
+	return sc.SystemPrompt, cat
 }
 
 // LoadSkillsCatalog reads system.md in full and scans subdirectories for
@@ -209,8 +226,13 @@ func (sc *SkillsContext) SearchSkills(keyword string, maxResults int) []SkillCat
 		return nil
 	}
 
+	sc.mu.Lock()
+	catalog := make([]SkillCatalogEntry, len(sc.Catalog))
+	copy(catalog, sc.Catalog)
+	sc.mu.Unlock()
+
 	var results []SkillCatalogEntry
-	for _, entry := range sc.Catalog {
+	for _, entry := range catalog {
 		haystack := strings.ToLower(entry.Name) + " " + strings.ToLower(entry.Description)
 		for _, tok := range tokens {
 			if strings.Contains(haystack, tok) {

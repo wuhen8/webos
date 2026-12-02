@@ -266,22 +266,22 @@ const files = await FM.fs.list('local', '/home')
 // 返回: [{ name, path, isDir, size, extension, modifiedTime }, ...]
 ```
 
-#### FM.fs.read(nodeId, path)
+#### FM.fs.read(nodeId, path, opts?) / FM.fs.readText(nodeId, path, opts?)
 
-读取文件内容（文本）。
+基于 HTTP Range 的原始字节流读取（返回 `Uint8Array`）或 UTF-8 文本读取。
 
 ```js
-const result = await FM.fs.read('local', '/etc/hostname')
-// 返回: { path: "/etc/hostname", content: "my-server\n" }
+const { data, offset, nextOffset, totalSize, eof } = await FM.fs.read('local_1', '/etc/hostname')
+const text = await FM.fs.readText('local_1', '/etc/hostname')
 ```
 
-#### FM.fs.write(nodeId, path, content)
+#### FM.fs.write(nodeId, path, content, opts?)
 
-写入文件内容。
+写入文件内容（支持 `Uint8Array` / `ArrayBuffer` / `Blob` / `string` 原始流）。
 
 ```js
-await FM.fs.write('local', '/tmp/test.txt', 'Hello World')
-// 返回: { path: "/tmp/test.txt" }
+await FM.fs.write('local_1', '/tmp/test.txt', 'Hello World')
+// 返回: { path: "/tmp/test.txt", size: 11 }
 ```
 
 #### FM.fs.mkdir(nodeId, parentPath, dirName)
@@ -594,8 +594,8 @@ FM.off('terminal.output') // 移除所有
         } else {
           li.onclick = async () => {
             try {
-              const data = await FM.fs.read('local', file.path)
-              alert(data.content.substring(0, 500))
+              const content = await FM.fs.readText('local_1', file.path)
+              alert(content.substring(0, 500))
             } catch (e) {
               alert('无法读取: ' + e.message)
             }

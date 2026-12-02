@@ -2,7 +2,6 @@ package handler
 
 import (
 	"net/http"
-	"strings"
 
 	"webos-backend/internal/database"
 
@@ -12,12 +11,11 @@ import (
 // ExternalAISendHandler handles POST /api/ai/send — external API with token auth.
 func ExternalAISendHandler(c *gin.Context) {
 	// Extract Bearer token
-	auth := c.GetHeader("Authorization")
-	if !strings.HasPrefix(auth, "Bearer ") {
+	token, ok := extractBearerToken(c.GetHeader("Authorization"))
+	if !ok {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "missing or invalid Authorization header"})
 		return
 	}
-	token := strings.TrimPrefix(auth, "Bearer ")
 
 	if !database.ValidateAPIToken(token) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired token"})
@@ -45,7 +43,11 @@ func ExternalAISendHandler(c *gin.Context) {
 	// All messages (including commands) go through ChatService
 	result := chatSvc.SendMessage(req.ConversationID, req.Message, clientID, req.ProviderID, req.Model)
 	if !result.Accepted {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "enqueue failed"})
+		errMsg := result.Reason
+		if errMsg == "" {
+			errMsg = "enqueue failed"
+		}
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsg})
 		return
 	}
 

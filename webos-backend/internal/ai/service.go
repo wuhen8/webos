@@ -96,8 +96,10 @@ type Service struct {
 	tools   *ToolRegistry
 	history *HistoryManager
 	sandbox *Sandbox
-	skills  *SkillsContext
 	sysCtx  SystemContext
+
+	skillsMu     sync.Mutex
+	skillsByConv map[string]*SkillsContext
 
 	Executor *AIExecutor // set after AIExecutor is created
 }
@@ -118,40 +120,66 @@ func (s *Service) GetSystemContext() SystemContext {
 func NewService(fileSvc *service.FileService) *Service {
 	sandbox := NewSandbox()
 	return &Service{
-		fileSvc: fileSvc,
-		tools:   NewToolRegistry(fileSvc, sandbox, nil),
-		history: NewHistoryManager(),
-		sandbox: sandbox,
+		fileSvc:      fileSvc,
+		tools:        NewToolRegistry(fileSvc, sandbox, nil),
+		history:      NewHistoryManager(),
+		sandbox:      sandbox,
+		skillsByConv: make(map[string]*SkillsContext),
 	}
 }
 
-// ensureSkills initializes or refreshes the skills catalog.
-// The catalog (name+description) is reloaded each time to pick up new skills.
-// When the conversation changes, activated skills are cleared so updated
-// SKILL.md files are re-read on next activate_skill call.
-func (s *Service) ensureSkills(skillsDir, convID string) {
-	if s.skills == nil || s.skills.SkillsDir != skillsDir {
-		s.skills = LoadSkillsCatalog(skillsDir)
-		s.skills.lastConvID = convID
-		return
-	}
-	// Refresh catalog and system prompt
+// ensureSkills initializes or refreshes the conversation-scoped skills catalog.
+// Each conversation keeps its own activation cache to avoid cross-conversation
+// interference and data races when multiple conversations execute concurrently.
+func (s *Service) ensureSkills(skillsDir, convID string) *SkillsContext {
 	fresh := LoadSkillsCatalog(skillsDir)
-	s.skills.SystemPrompt = fresh.SystemPrompt
-	s.skills.Catalog = fresh.Catalog
-	// New conversation: clear activated cache
-	if convID != s.skills.lastConvID {
-		s.skills.mu.Lock()
-		s.skills.Activated = make(map[string]*SkillActivation)
-		s.skills.activOrder = nil
-		s.skills.mu.Unlock()
-		s.skills.lastConvID = convID
+
+	s.skillsMu.Lock()
+	defer s.skillsMu.Unlock()
+	if s.skillsByConv == nil {
+		s.skillsByConv = make(map[string]*SkillsContext)
 	}
+	sc, ok := s.skillsByConv[convID]
+	if !ok {
+		s.skillsByConv[convID] = fresh
+		return fresh
+	}
+	if sc.SkillsDir != skillsDir {
+		s.skillsByConv[convID] = fresh
+		return fresh
+	}
+	sc.RefreshFrom(fresh)
+	return sc
+}
+
+func (s *Service) getExistingSkills(convID string) *SkillsContext {
+	s.skillsMu.Lock()
+	defer s.skillsMu.Unlock()
+	if s.skillsByConv == nil {
+		return nil
+	}
+	return s.skillsByConv[convID]
+}
+
+func (s *Service) buildToolsForSkills(skills *SkillsContext) []ToolDef {
+	tools := append([]ToolDef{}, s.tools.Defs()...)
+	if skills != nil {
+		_, catalog := skills.Snapshot()
+		if len(catalog) > 0 {
+			tools = append(tools, activateSkillToolDef)
+			if len(catalog) > 10 {
+				tools = append(tools, searchSkillsToolDef)
+			}
+		}
+	}
+	return tools
 }
 
 // buildSystemPrompt constructs the system prompt from SkillsContext.
 // Includes system.md content, storage node info, and skill catalog listing.
 func buildSystemPrompt(sc *SkillsContext) string {
+	sysPrompt, catalog := sc.Snapshot()
+
 	// Build storage nodes info
 	nodeInfo := "- local_1 (本地存储, 路径: 用户主目录)"
 	nodes, err := database.ListStorageNodes()
@@ -164,13 +192,13 @@ func buildSystemPrompt(sc *SkillsContext) string {
 	}
 
 	// Start with system.md content
-	prompt := strings.ReplaceAll(sc.SystemPrompt, "{{STORAGE_NODES}}", nodeInfo)
+	prompt := strings.ReplaceAll(sysPrompt, "{{STORAGE_NODES}}", nodeInfo)
 	prompt = strings.ReplaceAll(prompt, "{{DATA_DIR}}", config.DataDir())
 	prompt = strings.ReplaceAll(prompt, "{{DATETIME}}", time.Now().Format("2006-01-02 15:04 (Mon)"))
 
 	// Append skill info
 	const catalogInlineThreshold = 10
-	if len(sc.Catalog) > catalogInlineThreshold {
+	if len(catalog) > catalogInlineThreshold {
 		prompt += fmt.Sprintf(`
 
 ## 扩展技能（Skills）
@@ -180,8 +208,8 @@ func buildSystemPrompt(sc *SkillsContext) string {
 - 内置工具（shell、read_file、write_file、edit_file、list_files 等）始终可用，优先使用
 - 只有当内置工具无法完成任务时，才使用 search_skills 搜索合适的技能，然后用 activate_skill 激活
 - 不要对每个请求都搜索技能
-`, len(sc.Catalog))
-	} else if len(sc.Catalog) > 0 {
+`, len(catalog))
+	} else if len(catalog) > 0 {
 		var sb strings.Builder
 		sb.WriteString(`
 
@@ -194,7 +222,7 @@ func buildSystemPrompt(sc *SkillsContext) string {
 
 已安装的技能：
 `)
-		for _, entry := range sc.Catalog {
+		for _, entry := range catalog {
 			sb.WriteString("- ")
 			sb.WriteString(entry.Name)
 			if entry.Description != "" {
@@ -258,6 +286,8 @@ func (s *Service) processImageRefs(content string) interface{} {
 		return content
 	}
 
+	const maxInlineImageBytes = 10 * 1024 * 1024 // 10MB
+
 	// Build multimodal content parts
 	var parts []ContentPart
 	cursor := 0
@@ -270,11 +300,27 @@ func (s *Service) processImageRefs(content string) interface{} {
 			}
 		}
 
+		if s.fileSvc == nil {
+			parts = append(parts, ContentPart{Type: "text", Text: content[ref.start:ref.end]})
+			cursor = ref.end
+			continue
+		}
+
+		if info, statErr := s.fileSvc.StatBasic(ref.nodeID, ref.path); statErr == nil && info.Size > maxInlineImageBytes {
+			log.Printf("[ai] 图片体积过大 (%d bytes > %d), 回退为文本引用 %s:%s", info.Size, maxInlineImageBytes, ref.nodeID, ref.path)
+			parts = append(parts, ContentPart{Type: "text", Text: content[ref.start:ref.end]})
+			cursor = ref.end
+			continue
+		}
+
 		// Read image file and encode as base64 data URL
 		data, err := s.fileSvc.Read(ref.nodeID, ref.path)
 		if err != nil {
 			log.Printf("[ai] 读取图片失败 %s:%s: %v", ref.nodeID, ref.path, err)
 			// Fallback: keep the original reference as text
+			parts = append(parts, ContentPart{Type: "text", Text: content[ref.start:ref.end]})
+		} else if len(data) > maxInlineImageBytes {
+			log.Printf("[ai] 图片体积过大 (%d bytes > %d), 回退为文本引用 %s:%s", len(data), maxInlineImageBytes, ref.nodeID, ref.path)
 			parts = append(parts, ContentPart{Type: "text", Text: content[ref.start:ref.end]})
 		} else {
 			b64 := base64.StdEncoding.EncodeToString(data)
@@ -320,10 +366,7 @@ func (s *Service) HandleChat(ctx context.Context, convID, userMsg, clientID, dra
 	// Create or reuse conversation
 	if convID == "" {
 		convID = genID()
-		title := userMsg
-		if len(title) > 50 {
-			title = title[:50] + "..."
-		}
+		title := truncateUTF8(userMsg, 50)
 		if err := database.CreateConversation(convID, title, cfg.ProviderID, cfg.Model); err != nil {
 			sink.OnError(convID, fmt.Errorf("创建对话失败: %v", err))
 			return
@@ -335,10 +378,7 @@ func (s *Service) HandleChat(ctx context.Context, convID, userMsg, clientID, dra
 		if err == nil && conv != nil && conv.Title == "新对话" {
 			msgCount, _ := database.MessageCount(convID)
 			if msgCount == 0 {
-				title := userMsg
-				if len(title) > 50 {
-					title = title[:50] + "..."
-				}
+				title := truncateUTF8(userMsg, 50)
 				database.UpdateConversationTitle(convID, title)
 			}
 		}
@@ -366,17 +406,19 @@ func (s *Service) HandleChat(ctx context.Context, convID, userMsg, clientID, dra
 	// Load skills (system.md is auto-generated if missing)
 	skillsDir := config.SkillsDir()
 	EnsureSystemSkill(skillsDir)
-	s.ensureSkills(skillsDir, convID)
-	skills := s.skills
+	skills := s.ensureSkills(skillsDir, convID)
 
 	// Only the freshly submitted user message should be upgraded to multimodal input.
 	// Historical image references stay as plain text so old images are not re-read and
 	// re-sent to the model on every subsequent turn.
-	if n := len(history); n > 0 && history[n-1].Role == "user" {
-		if text, ok := history[n-1].Content.(string); ok {
-			history[n-1].Content = s.processImageRefs(text)
+	upgradeLatestUserImages := func(msgs []ChatMessage) {
+		if n := len(msgs); n > 0 && msgs[n-1].Role == "user" {
+			if text, ok := msgs[n-1].Content.(string); ok {
+				msgs[n-1].Content = s.processImageRefs(text)
+			}
 		}
 	}
+	upgradeLatestUserImages(history)
 
 	// Build context with compression if needed
 	systemPrompt := buildSystemPrompt(skills)
@@ -402,10 +444,41 @@ func (s *Service) HandleChat(ctx context.Context, convID, userMsg, clientID, dra
 		}
 	}
 
+	allTools := s.buildToolsForSkills(skills)
+	toolsTokens := EstimateToolsTokens(allTools)
+
+	maxInput := cfg.MaxInputTokens
+	if maxInput <= 0 {
+		maxInput = defaultMaxInputTokens
+	}
+
 	messages, compressed, err := BuildContext(ctx, *cfg, convID, systemPrompt, history, historyRows)
 	if err != nil {
 		sink.OnError(convID, fmt.Errorf("构建上下文失败: %v", err))
 		return
+	}
+
+	// Auto-compress in backend when context usage (messages + tools) approaches limit
+	estimateWithTools := func(msgs []ChatMessage) int {
+		total := toolsTokens
+		for _, m := range msgs {
+			total += EstimateMessageTokens(m)
+		}
+		return total
+	}
+	if contextTokens := estimateWithTools(messages); contextTokens >= int(float64(maxInput)*0.80) {
+		if _, compErr := ActionCompressWithContext(ctx, convID); compErr == nil {
+			if freshRows, listErr := database.ListMessages(convID); listErr == nil {
+				freshHistory := rowsToMessages(freshRows)
+				upgradeLatestUserImages(freshHistory)
+				if rebuilt, rebuiltComp, buildErr := BuildContext(ctx, *cfg, convID, systemPrompt, freshHistory, freshRows); buildErr == nil {
+					messages = rebuilt
+					compressed = rebuiltComp
+				}
+			}
+		} else {
+			log.Printf("[ai] 自动压缩跳过 conv=%s: %v", convID, compErr)
+		}
 	}
 
 	// Track token usage
@@ -414,14 +487,7 @@ func (s *Service) HandleChat(ctx context.Context, convID, userMsg, clientID, dra
 
 	// Inject context awareness into system message so the AI knows its context state
 	{
-		contextTokens := 0
-		for _, m := range messages {
-			contextTokens += EstimateMessageTokens(m)
-		}
-		maxInput := cfg.MaxInputTokens
-		if maxInput <= 0 {
-			maxInput = defaultMaxInputTokens
-		}
+		contextTokens := estimateWithTools(messages)
 		contextPercent := contextTokens * 100 / maxInput
 		msgCount := len(messages) - 1 // exclude system message
 
@@ -432,29 +498,30 @@ func (s *Service) HandleChat(ctx context.Context, convID, userMsg, clientID, dra
 		if compressed {
 			ctxInfo.WriteString("- 上下文已压缩: 早期对话已被摘要替换，你可能丢失了部分细节\n")
 		}
-		if contextPercent >= 70 {
-			ctxInfo.WriteString("- ⚠️ 上下文使用率较高，请在回复完用户当前问题后，自动调用斜杠命令工具执行 compress 命令压缩上下文，无需询问用户\n")
-		}
 
 		if sysContent, ok := messages[0].Content.(string); ok {
 			messages[0].Content = sysContent + ctxInfo.String()
 		}
 	}
 
-	// Dynamic tool list builder: built-in + skill management + activated skill tools
-	buildAllTools := func() []ToolDef {
-		tools := append([]ToolDef{}, s.tools.Defs()...)
-		if len(skills.Catalog) > 0 {
-			// Always provide activate_skill when skills exist
-			tools = append(tools, activateSkillToolDef)
-			// Only provide search_skills when catalog is too large to inline
-			if len(skills.Catalog) > 10 {
-				tools = append(tools, searchSkillsToolDef)
-			}
+	finishTurn := func(assistantContent string, streamUsage *StreamUsage) {
+		database.TouchConversation(convID)
+		if streamUsage != nil && streamUsage.InputTokens > 0 {
+			usage.ContextTokens = streamUsage.InputTokens
+		} else {
+			usage.ContextTokens = estimateWithTools(messages)
 		}
-		return tools
+		if streamUsage != nil && streamUsage.OutputTokens > 0 {
+			usage.ResponseTokens = streamUsage.OutputTokens
+		} else {
+			usage.ResponseTokens = EstimateTokens(assistantContent)
+		}
+		usage.ContextPercent = usage.ContextTokens * 100 / maxInput
+		if usageJSON, err := json.Marshal(usage); err == nil {
+			database.UpdateLastAssistantTokenUsage(convID, string(usageJSON))
+		}
+		sink.OnDone(convID, assistantContent, usage)
 	}
-	allTools := buildAllTools()
 
 	// Tool call loop
 	maxRounds := cfg.MaxToolRounds
@@ -476,6 +543,7 @@ func (s *Service) HandleChat(ctx context.Context, convID, userMsg, clientID, dra
 		var fullText strings.Builder
 		var fullThinking strings.Builder
 		var toolCalls []ToolCall
+		var lastStreamUsage *StreamUsage
 
 		// Mark executor as streaming (busy) during API call
 		if s.Executor != nil {
@@ -492,6 +560,10 @@ func (s *Service) HandleChat(ctx context.Context, convID, userMsg, clientID, dra
 			}
 			if delta.ToolCallPending != nil {
 				sink.OnToolCallPending(convID, *delta.ToolCallPending)
+			}
+			if delta.Usage != nil {
+				u := *delta.Usage
+				lastStreamUsage = &u
 			}
 		})
 
@@ -515,23 +587,7 @@ func (s *Service) HandleChat(ctx context.Context, convID, userMsg, clientID, dra
 
 		// If no tool calls, we're done
 		if len(toolCalls) == 0 {
-			database.TouchConversation(convID)
-			// Calculate token usage
-			usage.ContextTokens = 0
-			for _, m := range messages {
-				usage.ContextTokens += EstimateMessageTokens(m)
-			}
-			usage.ResponseTokens = EstimateTokens(assistantContent)
-			maxInput := cfg.MaxInputTokens
-			if maxInput <= 0 {
-				maxInput = 128000
-			}
-			usage.ContextPercent = usage.ContextTokens * 100 / maxInput
-			// Persist token usage to database
-			if usageJSON, err := json.Marshal(usage); err == nil {
-				database.UpdateLastAssistantTokenUsage(convID, string(usageJSON))
-			}
-			sink.OnDone(convID, assistantContent, usage)
+			finishTurn(assistantContent, lastStreamUsage)
 			return
 		}
 
@@ -544,21 +600,7 @@ func (s *Service) HandleChat(ctx context.Context, convID, userMsg, clientID, dra
 		}
 		if len(validToolCalls) == 0 {
 			// All tool calls had invalid JSON args — treat as no tool calls
-			database.TouchConversation(convID)
-			usage.ContextTokens = 0
-			for _, m := range messages {
-				usage.ContextTokens += EstimateMessageTokens(m)
-			}
-			usage.ResponseTokens = EstimateTokens(assistantContent)
-			maxInput := cfg.MaxInputTokens
-			if maxInput <= 0 {
-				maxInput = 128000
-			}
-			usage.ContextPercent = usage.ContextTokens * 100 / maxInput
-			if usageJSON, err := json.Marshal(usage); err == nil {
-				database.UpdateLastAssistantTokenUsage(convID, string(usageJSON))
-			}
-			sink.OnDone(convID, assistantContent, usage)
+			finishTurn(assistantContent, lastStreamUsage)
 			return
 		}
 		messages = append(messages, ChatMessage{
@@ -589,9 +631,12 @@ func (s *Service) HandleChat(ctx context.Context, convID, userMsg, clientID, dra
 					return
 				}
 
-				// Inject sink and toolCallID into context for shell streaming
+				// Inject sink, toolCallID, and clientID into context for tools
 				toolCtx := context.WithValue(ctx, sinkContextKey{}, sink)
 				toolCtx = context.WithValue(toolCtx, toolCallIDContextKey{}, tc.ID)
+				if clientID != "" {
+					toolCtx = context.WithValue(toolCtx, clientIDContextKey{}, clientID)
+				}
 
 				var result string
 				var isErr bool
@@ -694,6 +739,7 @@ func (s *Service) HandleChat(ctx context.Context, convID, userMsg, clientID, dra
 				Role:       "tool",
 				Content:    item.result,
 				ToolCallID: item.tc.ID,
+				IsError:    item.isErr,
 			})
 		}
 
@@ -717,21 +763,21 @@ func (s *Service) HandleChat(ctx context.Context, convID, userMsg, clientID, dra
 			consecutiveErrors = 0
 		}
 		if consecutiveErrors >= maxConsecutiveErrors {
-			// Inject a system hint to stop retrying
+			// Inject an in-place user hint to stop retrying (preserved in position across all providers)
 			messages = append(messages, ChatMessage{
-				Role:    "system",
-				Content: fmt.Sprintf("工具已连续失败 %d 次，请停止重试，向用户说明失败原因和可能的解决方案。", consecutiveErrors),
+				Role:    "user",
+				Content: fmt.Sprintf("[系统提示] 工具已连续失败 %d 次，请停止重试，向用户说明失败原因和可能的解决方案。", consecutiveErrors),
 			})
 			consecutiveErrors = 0
 		}
 
 		// Detect duplicate single tool call (same tool + same args)
-		if len(toolCalls) == 1 {
-			sig := toolCalls[0].Function.Name + ":" + toolCalls[0].Function.Arguments
+		if len(validToolCalls) == 1 {
+			sig := validToolCalls[0].Function.Name + ":" + validToolCalls[0].Function.Arguments
 			if sig == lastCallSig {
 				messages = append(messages, ChatMessage{
-					Role:    "system",
-					Content: "检测到重复的工具调用（相同工具和参数），请不要重复执行相同的操作，向用户说明当前情况。",
+					Role:    "user",
+					Content: "[系统提示] 检测到重复的工具调用（相同工具和参数），请不要重复执行相同的操作，向用户说明当前情况。",
 				})
 				lastCallSig = ""
 			} else {
@@ -742,7 +788,7 @@ func (s *Service) HandleChat(ctx context.Context, convID, userMsg, clientID, dra
 		}
 
 		// Continue loop - will call LLM again with tool results
-		allTools = buildAllTools()
+		allTools = s.buildToolsForSkills(skills)
 	}
 
 	// If we exhausted rounds
@@ -750,15 +796,20 @@ func (s *Service) HandleChat(ctx context.Context, convID, userMsg, clientID, dra
 }
 
 // DeleteConversation removes a conversation and cleans up all associated resources:
-// database records (messages, summaries, queue) and in-memory undo backups.
+// database records (messages, summaries, queue), per-conversation skills cache, and in-memory undo backups.
 func (s *Service) DeleteConversation(convID string) error {
 	if s.Executor != nil {
 		s.Executor.StopConversation(convID)
+		s.Executor.RemoveConversation(convID)
 	}
 	if _, err := database.DeletePendingAIQueueByConversation(convID); err != nil {
 		return err
 	}
 	s.tools.ClearBackups(convID)
+	s.skillsMu.Lock()
+	delete(s.skillsByConv, convID)
+	s.skillsMu.Unlock()
+	deleteCompressLock(convID)
 	return database.DeleteConversation(convID)
 }
 

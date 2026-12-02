@@ -1,4 +1,5 @@
 import i18n from '@/i18n'
+import { resolveI18nText } from '@/i18n/resolve'
 import { appRegistry, getDynamicApps } from './appRegistry'
 import { useSettingsStore } from '@/stores/settingsStore'
 import type { AppConfig, ContextMenuEntry } from '@/types'
@@ -126,11 +127,14 @@ export function buildOpenWithMenuItems(ext?: string): ContextMenuEntry[] {
   const currentDefault = ext ? getDefaultAppForExtension(ext) : null
 
   const items: ContextMenuEntry[] = apps.map(({ appId, config }) => {
-    const assoc = config.fileAssociations?.[0]
+    const lowerExt = ext?.toLowerCase()
+    const assoc = (lowerExt && config.fileAssociations?.find(a => a.extensions.some(e => e.toLowerCase() === lowerExt)))
+      || config.fileAssociations?.[0]
     const isCurrentDefault = appId === currentDefault
+    const displayLabel = resolveI18nText(assoc?.label || config.name)
     return {
       id: `open-with-${appId}`,
-      label: (assoc?.label || config.name) + (isCurrentDefault ? i18n.t('apps.fileManager.openWith.defaultSuffix') : ''),
+      label: displayLabel + (isCurrentDefault ? i18n.t('apps.fileManager.openWith.defaultSuffix') : ''),
       icon: assoc?.icon || config.icon,
       action: `fm.openWith.${appId}`,
     }

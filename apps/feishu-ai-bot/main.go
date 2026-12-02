@@ -75,23 +75,31 @@ func setCurrentConversationID(chatID, convID string) {
 	kvSet(feishuConversationKVKey(chatID), convID)
 }
 
+func clearCurrentConversationID(chatID string) {
+	chatID = strings.TrimSpace(chatID)
+	if chatID == "" {
+		return
+	}
+	if prev := strings.TrimSpace(chatConversations[chatID]); prev != "" {
+		delete(conversationChats, prev)
+	}
+	delete(chatConversations, chatID)
+	kvSet(feishuConversationKVKey(chatID), "")
+}
+
 func bindActiveChat(chatID string) string {
 	activeChatID = strings.TrimSpace(chatID)
 	return getCurrentConversationID(activeChatID)
 }
 
-func ensureConversationID(chatID, userText string) string {
+func ensureConversationID(chatID string) string {
 	convID := bindActiveChat(chatID)
 	if convID != "" {
 		return convID
 	}
-	placeholder := strings.TrimSpace(userText)
-	if placeholder == "" {
-		placeholder = "[飞书会话初始化]"
-	}
 	resp := request("chat.send", map[string]interface{}{
 		"conversationId": "",
-		"messageContent": placeholder,
+		"messageContent": "[飞书会话初始化]",
 		"clientId":       "feishu-ai-bot",
 	})
 	var result struct {
@@ -115,6 +123,33 @@ func ensureConversationID(chatID, userText string) string {
 		return convID
 	}
 	return bindActiveChat(chatID)
+}
+
+func sendChatToAI(chatID, convID, messageContent string) {
+	if convID == "" {
+		convID = ensureConversationID(chatID)
+	}
+	if convID == "" {
+		return
+	}
+	resp := request("chat.send", map[string]interface{}{
+		"conversationId": convID,
+		"messageContent": messageContent,
+		"clientId":       "feishu-ai-bot",
+	})
+	var result struct {
+		Accepted       bool   `json:"accepted"`
+		Reason         string `json:"reason"`
+		ConversationID string `json:"conversationId"`
+	}
+	if json.Unmarshal([]byte(resp), &result) == nil {
+		if !result.Accepted && strings.TrimSpace(result.Reason) != "" {
+			logMsg(fmt.Sprintf("ERROR: 飞书发送消息失败 chat=%s reason=%s", chatID, result.Reason))
+		}
+		if newConvID := strings.TrimSpace(result.ConversationID); newConvID != "" && newConvID != convID {
+			setCurrentConversationID(chatID, newConvID)
+		}
+	}
 }
 
 func main() {}
@@ -568,17 +603,7 @@ func handleTextMessage(msg struct {
 
 	deltaCount = 0
 	replyBuf.Reset()
-	if convID == "" {
-		convID = ensureConversationID(chatID, userText)
-	}
-	if convID == "" {
-		return
-	}
-	request("chat.send", map[string]interface{}{
-		"conversationId": convID,
-		"messageContent": userText,
-		"clientId":       "feishu-ai-bot",
-	})
+	sendChatToAI(chatID, convID, userText)
 }
 
 // handleImageMessage 处理图片消息
@@ -754,6 +779,9 @@ func onChatError(data json.RawMessage) {
 	}
 	flushReplyBuf(true)
 	inCodeBlock = false
+	if strings.Contains(d.Error, "对话不存在") {
+		clearCurrentConversationID(chatID)
+	}
 	sendFeishuAsync(chatID, "AI 错误: "+d.Error)
 }
 
@@ -838,7 +866,7 @@ func onCommandResult(data json.RawMessage) {
 	if chatID == "" && strings.TrimSpace(d.TargetConversationID) != "" {
 		chatID = lookupConversationChatID(d.TargetConversationID)
 	}
-	if chatID == "" && d.SwitchConversation && d.RoutePolicy == "directed" && d.OwnerClientID == currentAppID {
+	if chatID == "" && d.RoutePolicy == "directed" && d.OwnerClientID == currentAppID {
 		chatID = strings.TrimSpace(activeChatID)
 	}
 	if chatID == "" {
@@ -1190,20 +1218,9 @@ func handleDownloadComplete(pending *PendingDownload, respBody string) {
 		activeChatID = strings.TrimSpace(pending.ChatID)
 		setCurrentConversationID(activeChatID, convID)
 	}
-	if convID == "" {
-		convID = ensureConversationID(pending.ChatID, userText)
-	}
-	if convID == "" {
-		return
-	}
-
 	activeChatID = strings.TrimSpace(pending.ChatID)
 	deltaCount = 0
-	request("chat.send", map[string]interface{}{
-		"conversationId": convID,
-		"messageContent": userText,
-		"clientId":       "feishu-ai-bot",
-	})
+	sendChatToAI(pending.ChatID, convID, userText)
 }
 
 func min(a, b int) int {

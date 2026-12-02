@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 
+	"webos-backend/internal/config"
 	"webos-backend/internal/database"
 	"webos-backend/internal/service"
 )
@@ -68,9 +69,8 @@ func createConversationForSend(seedContent, providerID, model string) (string, e
 	title := seedContent
 	if title == "" || isConversationInitMessage(title) {
 		title = "新对话"
-	}
-	if len(title) > 50 {
-		title = title[:50] + "..."
+	} else {
+		title = truncateUTF8(title, 50)
 	}
 	if err := database.CreateConversation(convID, title, cfg.ProviderID, cfg.Model); err != nil {
 		return "", fmt.Errorf("创建对话失败: %v", err)
@@ -82,7 +82,14 @@ func createConversationForSend(seedContent, providerID, model string) (string, e
 // clientID identifies the caller — used for both ClientContext lookup and sink routing.
 func (cs *ChatService) SendMessage(convID, content, clientID, providerID, model string) EnqueueResult {
 	resolvedConvID := convID
-	if resolvedConvID == "" {
+	_, _, isCmd := ParseCommand(content)
+	if resolvedConvID != "" {
+		if conv, err := database.GetConversation(resolvedConvID); err == nil && conv == nil {
+			// Stale conversation ID (e.g. deleted from Web UI) — clear so a fresh conversation can be created.
+			resolvedConvID = ""
+		}
+	}
+	if !isCmd && resolvedConvID == "" {
 		newConvID, err := createConversationForSend(content, providerID, model)
 		if err != nil {
 			return EnqueueResult{Accepted: false, Reason: err.Error()}
@@ -213,15 +220,25 @@ func (cs *ChatService) GetContextStatus(convID string) (*ContextStatus, error) {
 	}
 	msgs := rowsToMessages(rows)
 
-	// Build system prompt (use skills if available, otherwise use default)
+	// Build system prompt safely using conversation-scoped skills if available
 	systemPrompt := defaultSystemPrompt
-	if cs.service.skills != nil {
-		systemPrompt = buildSystemPrompt(cs.service.skills)
+	var toolsTokens int
+	if sc := cs.service.getExistingSkills(convID); sc != nil {
+		if sysPrompt, _ := sc.Snapshot(); sysPrompt != "" {
+			systemPrompt = buildSystemPrompt(sc)
+		}
+		toolsTokens = EstimateToolsTokens(cs.service.buildToolsForSkills(sc))
+	} else {
+		sc := LoadSkillsCatalog(config.SkillsDir())
+		if sc.SystemPrompt != "" {
+			systemPrompt = buildSystemPrompt(sc)
+		}
+		toolsTokens = EstimateToolsTokens(cs.service.buildToolsForSkills(sc))
 	}
 
 	builtCtx, compressed, _ := BuildContext(context.Background(), *cfg, convID, systemPrompt, msgs, rows)
 
-	totalTokens := 0
+	totalTokens := toolsTokens
 	for _, m := range builtCtx {
 		totalTokens += EstimateMessageTokens(m)
 	}

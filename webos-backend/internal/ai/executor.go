@@ -179,10 +179,11 @@ type ExecutorStatus struct {
 }
 
 type conversationState struct {
-	workerRunning bool
-	running       bool
-	streaming     bool
-	cancelFn      context.CancelFunc
+	workerRunning    bool
+	running          bool
+	streaming        bool
+	deleteAfterDrain bool
+	cancelFn         context.CancelFunc
 }
 
 // AIExecutor manages the persisted queue and broadcast sink.
@@ -381,6 +382,25 @@ func (e *AIExecutor) clearWorkerRunning(convID string) {
 	e.mu.Lock()
 	if state, ok := e.conversations[convID]; ok {
 		state.workerRunning = false
+		if state.deleteAfterDrain && !state.running {
+			delete(e.conversations, convID)
+		}
+	}
+	e.mu.Unlock()
+}
+
+// RemoveConversation cleans up in-memory state for a deleted conversation.
+func (e *AIExecutor) RemoveConversation(convID string) {
+	if convID == "" {
+		return
+	}
+	e.mu.Lock()
+	if state, ok := e.conversations[convID]; ok {
+		if !state.workerRunning && !state.running {
+			delete(e.conversations, convID)
+		} else {
+			state.deleteAfterDrain = true
+		}
 	}
 	e.mu.Unlock()
 }
@@ -416,16 +436,11 @@ func getConvTitle(convID string) string {
 	if convID == "" {
 		return ""
 	}
-	convs, err := database.ListConversations()
-	if err != nil {
+	conv, err := database.GetConversation(convID)
+	if err != nil || conv == nil {
 		return convID
 	}
-	for _, c := range convs {
-		if c.ID == convID {
-			return c.Title
-		}
-	}
-	return convID
+	return conv.Title
 }
 
 // Start launches the scheduler that assigns work to per-conversation workers.

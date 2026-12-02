@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -71,11 +72,23 @@ const (
 	maxRetryCount  = 5                // max retry attempts for 429/5xx/connection errors
 )
 
-// getHTTPClient returns an HTTP client with optional proxy support.
+var (
+	proxyClientsMu sync.RWMutex
+	proxyClients   = make(map[string]*http.Client)
+)
+
+// getHTTPClient returns a cached HTTP client with optional proxy support.
 // If proxyURL is empty, returns the default client.
 func getHTTPClient(proxyURL string) (*http.Client, error) {
 	if proxyURL == "" {
 		return httpClient, nil
+	}
+
+	proxyClientsMu.RLock()
+	cached, ok := proxyClients[proxyURL]
+	proxyClientsMu.RUnlock()
+	if ok {
+		return cached, nil
 	}
 
 	parsedURL, err := url.Parse(proxyURL)
@@ -103,10 +116,50 @@ func getHTTPClient(proxyURL string) (*http.Client, error) {
 		return nil, fmt.Errorf("unsupported proxy scheme: %s (支持 http/https/socks5)", parsedURL.Scheme)
 	}
 
-	return &http.Client{
+	cli := &http.Client{
 		Timeout:   10 * time.Minute,
 		Transport: transport,
-	}, nil
+	}
+
+	proxyClientsMu.Lock()
+	if existing, exists := proxyClients[proxyURL]; exists {
+		proxyClientsMu.Unlock()
+		transport.CloseIdleConnections()
+		return existing, nil
+	}
+	proxyClients[proxyURL] = cli
+	proxyClientsMu.Unlock()
+	return cli, nil
+}
+
+// watchContextCancel closes body immediately when ctx is cancelled, unblocking
+// any blocked scanner.Scan() / Read(). The returned cleanup function must be deferred.
+func watchContextCancel(ctx context.Context, body io.Closer) func() {
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			body.Close()
+		case <-done:
+		}
+	}()
+	return func() {
+		close(done)
+		body.Close()
+	}
+}
+
+// parseSSEField extracts the value of an SSE line with the given field prefix
+// (e.g. "data:" or "event:"), stripping at most one optional leading space per SSE spec.
+func parseSSEField(line, prefix string) (string, bool) {
+	if !strings.HasPrefix(line, prefix) {
+		return "", false
+	}
+	val := line[len(prefix):]
+	if strings.HasPrefix(val, " ") {
+		val = val[1:]
+	}
+	return val, true
 }
 
 // httpClient is a shared HTTP client with reasonable timeouts for streaming.
@@ -221,6 +274,7 @@ type StreamDelta struct {
 	Thinking        string           // reasoning/thinking content delta
 	ToolCalls       []ToolCall       // tool call deltas (may have partial arguments)
 	ToolCallPending *ToolCallPending // emitted once when a tool call name is first detected
+	Usage           *StreamUsage     // optional provider-reported token usage
 	Done            bool             // true when finish_reason is present
 	ToolUse         bool             // true when finish_reason == "tool_calls"
 }
@@ -258,6 +312,10 @@ type sseChoice struct {
 
 type sseChunk struct {
 	Choices []sseChoice `json:"choices"`
+	Usage   *struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+	} `json:"usage,omitempty"`
 }
 
 // ChatStream sends a streaming chat completion request and calls cb for each delta.
@@ -309,26 +367,28 @@ func chatStreamOpenAI(ctx context.Context, cfg AIConfig, messages []ChatMessage,
 
 	// Context cancellation watcher: close response body when context is cancelled.
 	// This unblocks scanner.Scan() which may be stuck in Read().
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			resp.Body.Close()
-		case <-done:
-		}
-	}()
-	defer func() {
-		close(done)
-		resp.Body.Close()
-	}()
+	defer watchContextCancel(ctx, resp.Body)()
 
 	// Parse SSE stream
 	// Accumulate tool calls by index
 	toolCallMap := make(map[int]*ToolCall)
 	notifiedTools := make(map[int]bool) // track which tool calls have been notified as pending
 	var isToolUse bool
-	var inThinkTag bool       // tracking <think> tag state across deltas
+	var inThinkTag bool        // tracking <think> tag state across deltas
 	var tagBuf strings.Builder // buffer for partial tag detection
+
+	flushTagBuf := func() {
+		if tagBuf.Len() == 0 {
+			return
+		}
+		rem := tagBuf.String()
+		tagBuf.Reset()
+		if inThinkTag {
+			cb(StreamDelta{Thinking: rem})
+		} else {
+			cb(StreamDelta{Content: rem})
+		}
+	}
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
@@ -342,10 +402,10 @@ func chatStreamOpenAI(ctx context.Context, cfg AIConfig, messages []ChatMessage,
 
 		line := scanner.Text()
 
-		if !strings.HasPrefix(line, "data: ") {
+		data, ok := parseSSEField(line, "data:")
+		if !ok {
 			continue
 		}
-		data := strings.TrimPrefix(line, "data: ")
 		if data == "[DONE]" {
 			break
 		}
@@ -364,6 +424,13 @@ func chatStreamOpenAI(ctx context.Context, cfg AIConfig, messages []ChatMessage,
 		var chunk sseChunk
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			continue
+		}
+
+		if chunk.Usage != nil && (chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0) {
+			cb(StreamDelta{Usage: &StreamUsage{
+				InputTokens:  chunk.Usage.PromptTokens,
+				OutputTokens: chunk.Usage.CompletionTokens,
+			}})
 		}
 
 		if len(chunk.Choices) == 0 {
@@ -487,6 +554,7 @@ func chatStreamOpenAI(ctx context.Context, cfg AIConfig, messages []ChatMessage,
 
 		// Check finish reason
 		if choice.FinishReason != nil {
+			flushTagBuf()
 			if *choice.FinishReason == "tool_calls" {
 				isToolUse = true
 			}
@@ -495,19 +563,24 @@ func chatStreamOpenAI(ctx context.Context, cfg AIConfig, messages []ChatMessage,
 		}
 	}
 
+	flushTagBuf()
+
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("read SSE stream: %w", err)
 	}
 
-	// Convert map to sorted slice
+	// Convert map to sorted slice by index (handles sparse/non-zero-based indices)
 	if len(toolCallMap) == 0 {
 		return nil, nil
 	}
-	result := make([]ToolCall, 0, len(toolCallMap))
-	for i := 0; i < len(toolCallMap); i++ {
-		if tc, ok := toolCallMap[i]; ok {
-			result = append(result, *tc)
-		}
+	indices := make([]int, 0, len(toolCallMap))
+	for idx := range toolCallMap {
+		indices = append(indices, idx)
+	}
+	sort.Ints(indices)
+	result := make([]ToolCall, 0, len(indices))
+	for _, idx := range indices {
+		result = append(result, *toolCallMap[idx])
 	}
 	return result, nil
 }

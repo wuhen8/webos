@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"webos-backend/internal/auth"
+	"webos-backend/internal/database"
 	"webos-backend/internal/response"
 
 	"github.com/gin-gonic/gin"
@@ -117,6 +118,32 @@ func UpdatePasswordHandler(c *gin.Context) {
 	response.SuccessMsg(c, nil, "Password updated")
 }
 
+// extractBearerToken extracts the token from a "Bearer <token>" Authorization header.
+func extractBearerToken(authHeader string) (string, bool) {
+	if !strings.HasPrefix(authHeader, "Bearer ") {
+		return "", false
+	}
+	token := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+	if token == "" {
+		return "", false
+	}
+	return token, true
+}
+
+// validateJWTOrAPIToken validates either a user JWT or a persistent API token.
+func validateJWTOrAPIToken(token string) (username string, authType string, ok bool) {
+	if token == "" {
+		return "", "", false
+	}
+	if claims, err := auth.ValidateToken(token); err == nil {
+		return claims.Username, "jwt", true
+	}
+	if database.ValidateAPIToken(token) {
+		return "", "api_token", true
+	}
+	return "", "", false
+}
+
 // JWTAuthMiddleware JWT auth middleware.
 func JWTAuthMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -136,8 +163,8 @@ func JWTAuthMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		tokenString := strings.TrimPrefix(authHeader, "Bearer ")
-		if tokenString == authHeader {
+		tokenString, ok := extractBearerToken(authHeader)
+		if !ok {
 			response.Error(c, http.StatusUnauthorized, 401, "Invalid authorization format")
 			c.Abort()
 			return
@@ -151,6 +178,39 @@ func JWTAuthMiddleware() gin.HandlerFunc {
 		}
 
 		c.Set("username", claims.Username)
+		c.Set("authType", "jwt")
+		c.Next()
+	}
+}
+
+// TokenOrJWTAuthMiddleware accepts either a user JWT or a persistent API token.
+func TokenOrJWTAuthMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		authHeader := c.GetHeader("Authorization")
+		if authHeader == "" {
+			response.Error(c, http.StatusUnauthorized, 401, "Authorization header required")
+			c.Abort()
+			return
+		}
+
+		tokenString, ok := extractBearerToken(authHeader)
+		if !ok {
+			response.Error(c, http.StatusUnauthorized, 401, "Invalid authorization format")
+			c.Abort()
+			return
+		}
+
+		username, authType, valid := validateJWTOrAPIToken(tokenString)
+		if !valid {
+			response.Error(c, http.StatusUnauthorized, 401, "Invalid or expired token")
+			c.Abort()
+			return
+		}
+
+		if username != "" {
+			c.Set("username", username)
+		}
+		c.Set("authType", authType)
 		c.Next()
 	}
 }

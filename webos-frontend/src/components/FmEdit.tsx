@@ -69,11 +69,12 @@ const FmEdit = forwardRef<FmEditApi, FmEditProps>(function FmEdit(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 's') {
         e.preventDefault()
-        onSave?.()
+        if (!readOnly) onSave?.()
         return
       }
       if (e.key === 'Tab') {
         e.preventDefault()
+        if (readOnly) return
         const ta = e.currentTarget
         const start = ta.selectionStart
         const end = ta.selectionEnd
@@ -86,7 +87,7 @@ const FmEdit = forwardRef<FmEditApi, FmEditProps>(function FmEdit(
         })
       }
     },
-    [onSave, onChange],
+    [onSave, onChange, readOnly],
   )
 
   const isDark = theme === 'vs-dark'

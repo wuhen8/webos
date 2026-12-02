@@ -18,8 +18,6 @@ func init() {
 	RegisterHandlers(map[string]Handler{
 		"fs.list":             handleFsList,
 		"fs.search":           handleFsSearch,
-		"fs.read":             handleFsRead,
-		"fs.write":            handleFsWrite,
 		"fs.mkdir":            handleFsMkdir,
 		"fs.create":           handleFsCreate,
 		"fs.delete":           handleFsDelete,
@@ -90,37 +88,6 @@ func handleFsSearch(c *WSConn, raw json.RawMessage) {
 			results = []storage.FileInfo{}
 		}
 		c.Reply("fs.search", p.ReqID, results)
-	}()
-}
-
-func handleFsRead(c *WSConn, raw json.RawMessage) {
-	var p fsReq
-	json.Unmarshal(raw, &p)
-	go func() {
-		content, err := fileSvc.Read(p.NodeID, p.Path)
-		if err != nil {
-			c.ReplyErr("fs.error", p.ReqID, err)
-		} else {
-			c.Reply("fs.read", p.ReqID, map[string]string{
-				"path":    p.Path,
-				"content": string(content),
-			})
-		}
-	}()
-}
-
-func handleFsWrite(c *WSConn, raw json.RawMessage) {
-	var p struct {
-		fsReq
-		Content string `json:"content"`
-	}
-	json.Unmarshal(raw, &p)
-	go func() {
-		if err := fileSvc.Write(p.NodeID, p.Path, []byte(p.Content)); err != nil {
-			c.ReplyErr("fs.error", p.ReqID, err)
-		} else {
-			c.Reply("fs.write", p.ReqID, map[string]string{"path": p.Path})
-		}
 	}()
 }
 

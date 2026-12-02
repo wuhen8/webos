@@ -66,6 +66,17 @@ func setCurrentConversationID(chatID int, convID string) {
 	kvSet(telegramConversationKVKey(chatID), convID)
 }
 
+func clearCurrentConversationID(chatID int) {
+	if chatID == 0 {
+		return
+	}
+	if prev := strings.TrimSpace(chatConversations[chatID]); prev != "" {
+		delete(conversationChats, prev)
+	}
+	delete(chatConversations, chatID)
+	kvSet(telegramConversationKVKey(chatID), "")
+}
+
 func bindActiveChat(chatID int) string {
 	activeChatID = chatID
 	return getCurrentConversationID(chatID)
@@ -90,18 +101,14 @@ func lookupConversationChatID(convID string) int {
 	return conversationChats[convID]
 }
 
-func ensureConversationID(chatID int, userText string) string {
+func ensureConversationID(chatID int) string {
 	convID := bindActiveChat(chatID)
 	if convID != "" {
 		return convID
 	}
-	placeholder := strings.TrimSpace(userText)
-	if placeholder == "" {
-		placeholder = "[Telegram 会话初始化]"
-	}
 	resp := request("chat.send", map[string]interface{}{
 		"conversationId": "",
-		"messageContent": placeholder,
+		"messageContent": "[Telegram 会话初始化]",
 		"clientId":       "telegram-ai-bot",
 	})
 	var result struct {
@@ -129,6 +136,34 @@ func ensureConversationID(chatID int, userText string) string {
 		logMsg(fmt.Sprintf("WARN: Telegram 会话初始化已提交但尚未拿到会话ID chat=%d", chatID))
 	}
 	return convID
+}
+
+func sendChatToAI(chatID int, convID, messageContent string) bool {
+	if convID == "" {
+		convID = ensureConversationID(chatID)
+	}
+	if convID == "" {
+		return false
+	}
+	resp := request("chat.send", map[string]interface{}{
+		"conversationId": convID,
+		"messageContent": messageContent,
+		"clientId":       "telegram-ai-bot",
+	})
+	var result struct {
+		Accepted       bool   `json:"accepted"`
+		Reason         string `json:"reason"`
+		ConversationID string `json:"conversationId"`
+	}
+	if json.Unmarshal([]byte(resp), &result) == nil {
+		if !result.Accepted && strings.TrimSpace(result.Reason) != "" {
+			logMsg(fmt.Sprintf("ERROR: Telegram 发送消息失败 chat=%d reason=%s", chatID, result.Reason))
+		}
+		if newConvID := strings.TrimSpace(result.ConversationID); newConvID != "" && newConvID != convID {
+			setCurrentConversationID(chatID, newConvID)
+		}
+	}
+	return true
 }
 
 func main() {}
@@ -301,6 +336,9 @@ func onChatError(data json.RawMessage) {
 		setCurrentConversationID(chatID, d.ConversationID)
 	}
 	finishReplyStream(chatID)
+	if strings.Contains(d.Error, "对话不存在") {
+		clearCurrentConversationID(chatID)
+	}
 	sendTelegramAsync(chatID, "AI 错误: "+d.Error, nil)
 }
 func onCommandResult(data json.RawMessage) {
@@ -319,7 +357,7 @@ func onCommandResult(data json.RawMessage) {
 	if chatID == 0 && strings.TrimSpace(d.TargetConversationID) != "" {
 		chatID = lookupConversationChatID(d.TargetConversationID)
 	}
-	if chatID == 0 && d.SwitchConversation && d.RoutePolicy == "directed" && d.OwnerClientID == currentAppID {
+	if chatID == 0 && d.RoutePolicy == "directed" && d.OwnerClientID == currentAppID {
 		chatID = activeChatID
 	}
 	if chatID == 0 {
@@ -395,16 +433,7 @@ func startTelegramDownload(fileID, fileName string, chatID int, convID string, u
 			// 降级：只发文本
 			if userText != "" {
 				beginReplyStream(chatID)
-				if convID == "" {
-					convID = ensureConversationID(chatID, userText)
-				}
-				if convID != "" {
-					request("chat.send", map[string]interface{}{
-						"conversationId": convID,
-						"messageContent": userText,
-						"clientId":       "telegram-ai-bot",
-					})
-				}
+				sendChatToAI(chatID, convID, userText)
 			}
 			return
 		}
@@ -437,16 +466,7 @@ func onDownloadComplete(pd *PendingDownload, savedPath, errMsg string) {
 		if pd.UserText != "" {
 			beginReplyStream(pd.ChatID)
 			convID := strings.TrimSpace(pd.ConvID)
-			if convID == "" {
-				convID = ensureConversationID(pd.ChatID, pd.UserText)
-			}
-			if convID != "" {
-				request("chat.send", map[string]interface{}{
-					"conversationId": convID,
-					"messageContent": pd.UserText,
-					"clientId":       "telegram-ai-bot",
-				})
-			}
+			sendChatToAI(pd.ChatID, convID, pd.UserText)
 		}
 		return
 	}
@@ -470,17 +490,7 @@ func onDownloadComplete(pd *PendingDownload, savedPath, errMsg string) {
 	beginReplyStream(pd.ChatID)
 	logMsg(fmt.Sprintf("[chat:%d] %s", pd.ChatID, userText[:min(len(userText), 100)]))
 	convID := strings.TrimSpace(pd.ConvID)
-	if convID == "" {
-		convID = ensureConversationID(pd.ChatID, userText)
-	}
-	if convID == "" {
-		return
-	}
-	request("chat.send", map[string]interface{}{
-		"conversationId": convID,
-		"messageContent": userText,
-		"clientId":       "telegram-ai-bot",
-	})
+	sendChatToAI(pd.ChatID, convID, userText)
 }
 
 func pollOnce() {
@@ -608,18 +618,10 @@ func pollOnce() {
 			beginReplyStream(incomingCID)
 			sendTypingAction(incomingCID)
 			convID := bindActiveChat(incomingCID)
-			if convID == "" {
-				convID = ensureConversationID(incomingCID, userText)
-				if convID == "" {
-					sendTelegramAsync(incomingCID, "当前会话正在初始化，请稍后重新发送一次命令。", nil)
-					continue
-				}
+			if !sendChatToAI(incomingCID, convID, userText) {
+				sendTelegramAsync(incomingCID, "当前会话正在初始化，请稍后重新发送一次命令。", nil)
+				continue
 			}
-			request("chat.send", map[string]interface{}{
-				"conversationId": convID,
-				"messageContent": userText,
-				"clientId":       "telegram-ai-bot",
-			})
 		}
 		if maxUpdateID > lastUpdateID {
 			lastUpdateID = maxUpdateID

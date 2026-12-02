@@ -18,10 +18,23 @@ import { useProcessStore, useSettingsStore, wrapStateRef, dragTabRef } from "@/s
 import { useWindowStore } from "@/stores/windowStore"
 import { useCurrentProcess } from "@/hooks/useCurrentProcess"
 import { useEditorStore } from "./store"
+import { TEXT_CHARSET_OPTIONS, type TextCharset } from "./rangeUtils"
 import { getFileType } from "@/lib/utils"
 
 interface EditorContentProps {
   win: WindowState
+}
+
+function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let idx = 0
+  let val = bytes
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024
+    idx++
+  }
+  return `${val >= 100 || idx === 0 ? Math.round(val) : val.toFixed(1)} ${units[idx]}`
 }
 
 function EditorContent({ win }: EditorContentProps) {
@@ -41,6 +54,7 @@ function EditorContent({ win }: EditorContentProps) {
 
   const [isEditingPath, setIsEditingPath] = useState(false)
   const [editFullPath, setEditFullPath] = useState("")
+  const [jumpPercent, setJumpPercent] = useState("")
   const pathInputRef = useRef<HTMLInputElement>(null)
   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const fmEditApiRef = useRef<FmEditApi | null>(null)
@@ -48,12 +62,23 @@ function EditorContent({ win }: EditorContentProps) {
   // Get current tab state
   const currentTab = tabs[activeTabIndex]
   const isNewFile = currentTab?.isNew === true
+  const isReadOnly = currentTab?.readOnly === true
+  const rangeState = currentTab?.rangeState
+
+  useEffect(() => {
+    if (isReadOnly && isEditingPath) {
+      setIsEditingPath(false)
+    }
+  }, [isReadOnly, isEditingPath])
 
   // Start editing path
   const startEditPath = useCallback(() => {
     const currentWin = useWindowStore.getState().windows.find(w => w.id === win.id)
     if (!currentWin) return
     const proc = useProcessStore.getState().getProcess(currentWin.pid)
+    const wd = proc?.state as Record<string, any> | undefined
+    const tab = (wd?.tabs as EditorTab[] | undefined)?.[wd?.activeTabIndex || 0]
+    if (tab?.readOnly) return
     setEditFullPath((proc?.state as any)?.file?.path || "/Users/untitled.txt")
     setIsEditingPath(true)
     setTimeout(() => {
@@ -74,6 +99,7 @@ function EditorContent({ win }: EditorContentProps) {
     if (!proc) return
     const wd = proc.state as Record<string, any>
     const tab = (wd.tabs as EditorTab[])?.[wd.activeTabIndex || 0]
+    if (tab?.readOnly) return
     const isNew = tab?.isNew === true
 
     if (isNew) {
@@ -87,6 +113,7 @@ function EditorContent({ win }: EditorContentProps) {
 
   // Save with path
   const handleSaveWithPath = async () => {
+    if (isReadOnly) return
     if (editFullPath.trim()) {
       useEditorStore.getState().updateFilePath(win.id, activeTabIndex, editFullPath.trim())
       const success = await useEditorStore.getState().saveEditorContent(win.id, editFullPath.trim())
@@ -101,6 +128,10 @@ function EditorContent({ win }: EditorContentProps) {
 
   // Path blur auto-save
   const handlePathBlur = async () => {
+    if (isReadOnly) {
+      setIsEditingPath(false)
+      return
+    }
     if (editFullPath.trim() && editFullPath.trim() !== file?.path) {
       useEditorStore.getState().updateFilePath(win.id, activeTabIndex, editFullPath.trim())
       const success = await useEditorStore.getState().saveEditorContent(win.id, editFullPath.trim())
@@ -130,6 +161,14 @@ function EditorContent({ win }: EditorContentProps) {
       // Shift+Alt+F - Format
       if (e.shiftKey && e.altKey && e.key === 'f') {
         e.preventDefault()
+        const currentWin = useWindowStore.getState().windows.find(w => w.id === win.id)
+        const proc = currentWin ? useProcessStore.getState().getProcess(currentWin.pid) : undefined
+        const wd = proc?.state as Record<string, any> | undefined
+        const tab = (wd?.tabs as EditorTab[] | undefined)?.[wd?.activeTabIndex || 0]
+        if (tab?.readOnly) {
+          toast({ title: t('apps.editor.content.readOnlyBadge'), description: t('apps.editor.content.readOnlyHint'), variant: "destructive" })
+          return
+        }
         const result = await useEditorStore.getState().formatEditor(win.id)
         if (result.ok) {
           toast({ title: t('apps.editor.content.format'), description: result.message })
@@ -193,7 +232,10 @@ function EditorContent({ win }: EditorContentProps) {
               {tab.isNew && (
                 <span className="px-1.5 py-0.5 text-[0.625rem] bg-blue-100 text-blue-600 rounded font-medium">{t('apps.editor.content.newBadge')}</span>
               )}
-              {tab.isModified && !tab.isNew && (
+              {tab.readOnly && (
+                <span className="px-1.5 py-0.5 text-[0.625rem] bg-amber-100 text-amber-700 rounded font-medium flex-shrink-0">{t('apps.editor.content.readOnlyBadge')}</span>
+              )}
+              {tab.isModified && !tab.isNew && !tab.readOnly && (
                 <span className="w-2 h-2 rounded-full bg-amber-400 flex-shrink-0 shadow-sm" />
               )}
               <button
@@ -254,15 +296,21 @@ function EditorContent({ win }: EditorContentProps) {
         ) : (
           <>
             <div
-              className="flex-1 min-w-0 cursor-pointer group"
-              onClick={startEditPath}
-              title={t('apps.editor.content.clickToEditPath')}
+              className={`flex-1 min-w-0 group ${isReadOnly ? "cursor-default" : "cursor-pointer"}`}
+              onClick={isReadOnly ? undefined : startEditPath}
+              title={isReadOnly ? t('apps.editor.content.readOnlyHint') : t('apps.editor.content.clickToEditPath')}
             >
               <div className="flex items-center gap-2">
                 <span className="text-sm font-medium text-slate-800 truncate">
                   {file?.path || t('apps.editor.content.unsaved')}
                 </span>
-                <Edit3 className="h-3.5 w-3.5 text-slate-400 opacity-0 group-hover:opacity-100 transition-opacity" />
+                {isReadOnly ? (
+                  <span className="px-1.5 py-0.5 text-[0.6875rem] bg-amber-100 text-amber-700 border border-amber-200 rounded font-medium flex-shrink-0">
+                    {t('apps.editor.content.readOnlyBadge')}
+                  </span>
+                ) : (
+                  <Edit3 className="h-3.5 w-3.5 text-slate-400 opacity-0 group-hover:opacity-100 transition-opacity" />
+                )}
               </div>
             </div>
 
@@ -270,10 +318,14 @@ function EditorContent({ win }: EditorContentProps) {
               <Button
                 size="sm"
                 onClick={handleSave}
+                disabled={isReadOnly}
+                title={isReadOnly ? t('apps.editor.content.readOnlyHint') : undefined}
                 className={`h-8 px-3 rounded-lg transition-all ${
-                  isModified || isNewFile
-                    ? "bg-purple-500 hover:bg-purple-600 text-white shadow-sm"
-                    : "bg-slate-100 hover:bg-slate-200 text-slate-600"
+                  isReadOnly
+                    ? "bg-slate-100 text-slate-400 cursor-not-allowed opacity-60"
+                    : isModified || isNewFile
+                      ? "bg-purple-500 hover:bg-purple-600 text-white shadow-sm"
+                      : "bg-slate-100 hover:bg-slate-200 text-slate-600"
                 }`}
               >
                 <Save className="h-3.5 w-3.5 mr-1.5" />
@@ -306,6 +358,92 @@ function EditorContent({ win }: EditorContentProps) {
         )}
       </div>
 
+      {isReadOnly && rangeState && (
+        <div className="px-4 py-1.5 bg-amber-50/95 border-b border-amber-200/80 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="font-medium text-amber-800">{t('apps.editor.content.readOnlyHint')}</span>
+            <span className="text-amber-400">|</span>
+            <span className="font-mono text-amber-700 truncate">
+              {rangeState.loading
+                ? t('apps.editor.content.loadingPage')
+                : `${formatByteSize(rangeState.offset)} - ${formatByteSize(rangeState.nextOffset)} / ${formatByteSize(rangeState.totalSize)} (${Math.min(100, (rangeState.nextOffset / Math.max(1, rangeState.totalSize)) * 100).toFixed(1)}%)`}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 flex-shrink-0">
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-6 px-2 text-xs border-amber-300 bg-white/80 hover:bg-amber-100 text-amber-900"
+              disabled={rangeState.loading || rangeState.offset === 0}
+              onClick={() => useEditorStore.getState().loadEditorRange(win.id, 'first')}
+            >
+              {t('apps.editor.content.firstPage')}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-6 px-2 text-xs border-amber-300 bg-white/80 hover:bg-amber-100 text-amber-900"
+              disabled={rangeState.loading || rangeState.offset === 0}
+              onClick={() => useEditorStore.getState().loadEditorRange(win.id, 'prev')}
+            >
+              {t('apps.editor.content.prevPage')}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-6 px-2 text-xs border-amber-300 bg-white/80 hover:bg-amber-100 text-amber-900"
+              disabled={rangeState.loading || rangeState.eof}
+              onClick={() => useEditorStore.getState().loadEditorRange(win.id, 'next')}
+            >
+              {t('apps.editor.content.nextPage')}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-6 px-2 text-xs border-amber-300 bg-white/80 hover:bg-amber-100 text-amber-900"
+              disabled={rangeState.loading || rangeState.eof}
+              onClick={() => useEditorStore.getState().loadEditorRange(win.id, 'tail')}
+            >
+              {t('apps.editor.content.tailPage')}
+            </Button>
+            <div className="flex items-center gap-1 ml-1">
+              <Input
+                type="number"
+                min={0}
+                max={100}
+                value={jumpPercent}
+                onChange={(e) => setJumpPercent(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    const p = Number(jumpPercent)
+                    if (Number.isFinite(p)) {
+                      useEditorStore.getState().loadEditorRange(win.id, 'percent', p)
+                    }
+                  }
+                }}
+                placeholder={t('apps.editor.content.percentPlaceholder')}
+                className="h-6 w-14 px-1.5 text-xs bg-white border-amber-300 font-mono"
+              />
+              <span className="text-amber-700">%</span>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-6 px-2 text-xs border-amber-300 bg-white/80 hover:bg-amber-100 text-amber-900"
+                disabled={rangeState.loading || jumpPercent.trim() === ''}
+                onClick={() => {
+                  const p = Number(jumpPercent)
+                  if (Number.isFinite(p)) {
+                    useEditorStore.getState().loadEditorRange(win.id, 'percent', p)
+                  }
+                }}
+              >
+                {t('apps.editor.content.jumpTo')}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 编辑器主体 */}
       <div className="flex-1 relative overflow-hidden">
         <FmEdit
@@ -315,6 +453,7 @@ function EditorContent({ win }: EditorContentProps) {
           theme={editorTheme as 'vs' | 'vs-dark'}
           fontSize={fontSize}
           wordWrap={wrapStateRef[win.id] ?? true}
+          readOnly={isReadOnly}
           onSave={() => handleSave()}
           onBlur={() => {
             if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current)
@@ -325,7 +464,7 @@ function EditorContent({ win }: EditorContentProps) {
               if (!proc) return
               const wd = proc.state as Record<string, any>
               const tab = (wd.tabs as EditorTab[])?.[wd.activeTabIndex || 0]
-              if (tab && !tab.isNew && wd.isModified) {
+              if (tab && !tab.isNew && !tab.readOnly && wd.isModified) {
                 useEditorStore.getState().saveEditorContent(currentWin.id)
               }
             }, 500)
@@ -341,7 +480,12 @@ function EditorContent({ win }: EditorContentProps) {
       <div className="h-7 px-4 bg-slate-100/80 backdrop-blur-xl border-t border-slate-200/60 flex items-center justify-between text-xs">
         <div className="flex items-center gap-4">
           <div className="flex items-center gap-1.5">
-            {isNewFile ? (
+            {isReadOnly ? (
+              <>
+                <span className="w-2 h-2 rounded-full bg-amber-400" />
+                <span className="text-amber-600 font-medium">{t('apps.editor.content.readOnlyStatus')}</span>
+              </>
+            ) : isNewFile ? (
               <>
                 <span className="w-2 h-2 rounded-full bg-blue-400 animate-pulse" />
                 <span className="text-blue-600 font-medium">{t('apps.editor.content.newFileStatus')}</span>
@@ -367,7 +511,16 @@ function EditorContent({ win }: EditorContentProps) {
           <span className="px-2 py-0.5 bg-slate-200/60 rounded text-[0.6875rem] font-medium">
             {file ? getFileType(file.name).toUpperCase() : "TXT"}
           </span>
-          <span>UTF-8</span>
+          <select
+            value={(currentTab?.charset as TextCharset) || 'utf-8'}
+            disabled={isNewFile || (isModified && !isReadOnly)}
+            onChange={(e) => { void useEditorStore.getState().setEditorCharset(win.id, e.target.value as TextCharset) }}
+            className="bg-transparent border border-slate-200/80 rounded px-1.5 py-0.5 text-xs text-slate-600 focus:outline-none focus:border-purple-400 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+          >
+            {TEXT_CHARSET_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>{opt.label}</option>
+            ))}
+          </select>
           <span>{t('apps.editor.content.fontSize', { size: fontSize })}</span>
         </div>
       </div>

@@ -1,5 +1,4 @@
 import { fsApi } from '@/lib/storageApi'
-import i18n from '@/i18n'
 import type { AppConfig, FileInfo } from '@/types'
 
 const imageExtensions = ['.jpg', '.jpeg', '.png', '.gif', '.svg', '.webp', '.bmp', '.ico']
@@ -19,7 +18,7 @@ export const manifest: AppConfig = {
   fileAssociations: [
     {
       extensions: imageExtensions,
-      label: i18n.t('apps.image.fileAssociation'),
+      label: 'i18n:apps.image.fileAssociation',
       icon: 'Image',
     },
   ],

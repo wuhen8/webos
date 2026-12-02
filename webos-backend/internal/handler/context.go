@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,6 +44,88 @@ type WSConn struct {
 	// Cancellable long-running operations, keyed by "type:key" (e.g. "fs.stat:nodeId:path")
 	CancelMu sync.Mutex
 	Cancels  map[string]context.CancelFunc
+
+	// ChatSink pushes AI/system events to this connection.
+	ChatSink ai.ChatSink
+
+	clientCtxMu      sync.RWMutex
+	defaultClientID  string
+	registeredCtxIDs map[string]string
+}
+
+// BindClientContext registers a client context and binds its sink routing to this connection.
+func (c *WSConn) BindClientContext(cc *ai.ClientContext) (string, error) {
+	if cc == nil || cc.ID == "" {
+		return "", errRequired("id")
+	}
+	ai.RegisterClientContext(cc)
+
+	sinkID := cc.ID + "#" + c.ConnID
+	if c.ChatSink != nil && chatSvc != nil {
+		chatSvc.GetSystemContext().Subscribe(sinkID, c.ChatSink)
+	}
+
+	c.clientCtxMu.Lock()
+	if c.registeredCtxIDs == nil {
+		c.registeredCtxIDs = make(map[string]string)
+	}
+	c.registeredCtxIDs[cc.ID] = sinkID
+	c.defaultClientID = cc.ID
+	c.clientCtxMu.Unlock()
+
+	return sinkID, nil
+}
+
+// UnbindClientContext removes a registered client context binding from this connection.
+func (c *WSConn) UnbindClientContext(id string) {
+	c.clientCtxMu.Lock()
+	sinkID, ok := c.registeredCtxIDs[id]
+	if ok {
+		delete(c.registeredCtxIDs, id)
+	}
+	if c.defaultClientID == id {
+		c.defaultClientID = ""
+	}
+	c.clientCtxMu.Unlock()
+
+	if ok {
+		unsubscribeAndMaybeUnregisterContext(id, sinkID)
+	}
+}
+
+// DefaultClientID returns the most recently bound client context ID for this connection, if any.
+func (c *WSConn) DefaultClientID() string {
+	c.clientCtxMu.RLock()
+	defer c.clientCtxMu.RUnlock()
+	return c.defaultClientID
+}
+
+// CleanupClientContexts unsubscribes all custom client contexts bound to this connection.
+func (c *WSConn) CleanupClientContexts() {
+	c.clientCtxMu.Lock()
+	bindings := c.registeredCtxIDs
+	c.registeredCtxIDs = nil
+	c.defaultClientID = ""
+	c.clientCtxMu.Unlock()
+
+	for id, sinkID := range bindings {
+		unsubscribeAndMaybeUnregisterContext(id, sinkID)
+	}
+}
+
+func unsubscribeAndMaybeUnregisterContext(clientID, sinkID string) {
+	if chatSvc == nil {
+		ai.UnregisterClientContext(clientID)
+		return
+	}
+	chatSvc.GetSystemContext().Unsubscribe(sinkID)
+	prefix := clientID + "#"
+	for _, activeID := range chatSvc.GetBroadcastSink().SinkIDs() {
+		if activeID == clientID || strings.HasPrefix(activeID, prefix) {
+			return
+		}
+	}
+	ai.UnregisterClientContext(clientID)
 }
 
 // TerminalSession holds a single pty session.
@@ -66,7 +149,7 @@ func (s *TerminalSession) Cleanup() {
 // ==================== Handler registry ====================
 
 // Handler is the signature for a domain-specific message handler.
-// Protocol-agnostic — used by WebSocket, wasm, and any future protocol adapter.
+// Protocol-agnostic — used by WebSocket and any future protocol adapter.
 type Handler func(c *WSConn, raw json.RawMessage)
 
 var (

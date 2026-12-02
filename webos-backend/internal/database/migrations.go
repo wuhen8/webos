@@ -137,15 +137,6 @@ var migrations = []string{
 		created_at INTEGER NOT NULL
 	);
 
-	CREATE TABLE IF NOT EXISTS wasm_kv (
-		app_id     TEXT NOT NULL,
-		key        TEXT NOT NULL,
-		value      BLOB,
-		updated_at INTEGER NOT NULL,
-		PRIMARY KEY (app_id, key)
-	);
-	CREATE INDEX idx_wasm_kv_app ON wasm_kv(app_id);
-
 	CREATE TABLE IF NOT EXISTS share_links (
 		token      TEXT PRIMARY KEY,
 		node_id    TEXT NOT NULL,

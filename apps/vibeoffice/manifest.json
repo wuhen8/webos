@@ -1,0 +1,23 @@
+{
+  "id": "vibeoffice",
+  "name": "VibeOffice 办公套件",
+  "description": "开源离线浏览器 Office 套件（Quire 文字 / Ledger 表格 / Lectern 演示），支持 .docx / .xlsx / .pptx 无损编辑与 WebOS 文件直开保存",
+  "icon": "FileText",
+  "version": "1.0.0",
+  "defaultSize": {
+    "width": 1180,
+    "height": 780
+  },
+  "fileAssociations": [
+    {
+      "extensions": [
+        ".docx", ".docm", ".dotx", ".dotm", ".doc", ".dot", ".rtf",
+        ".xlsx", ".xlsm", ".xltx", ".xltm", ".xls", ".xlt", ".csv", ".tsv",
+        ".pptx", ".pptm", ".ppsx", ".ppsm", ".potx", ".potm", ".ppt", ".pps"
+      ],
+      "isDefault": false,
+      "label": "VibeOffice 办公套件",
+      "icon": "FileText"
+    }
+  ]
+}

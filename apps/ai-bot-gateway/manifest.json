@@ -1,0 +1,20 @@
+{
+  "id": "ai-bot-gateway",
+  "name": "AI Bot 网关",
+  "description": "统一接入飞书、QQ、Telegram、微信等 AI 聊天机器人通道，支持独立通道代理、可视化配置、微信扫码登录与热启停",
+  "icon": "Bot",
+  "version": "1.1.0",
+  "styles": ["style.css"],
+  "defaultSize": { "width": 940, "height": 640 },
+  "exec": "gateway",
+  "binaries": {
+    "linux-amd64": "bin/gateway-linux-amd64",
+    "linux-arm64": "bin/gateway-linux-arm64",
+    "darwin-arm64": "bin/gateway-darwin-arm64",
+    "windows-amd64": "bin/gateway-win-amd64.exe"
+  },
+  "workingDir": "data",
+  "background": false,
+  "restartPolicy": "always",
+  "restartSec": 3
+}

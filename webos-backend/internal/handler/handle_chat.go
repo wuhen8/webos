@@ -65,6 +65,7 @@ func (s *wsSink) OnMediaAttachment(convID string, attachment ai.MediaAttachment)
 func (s *wsSink) OnDone(convID, fullText string, usage ai.TokenUsage) {
 	s.writeJSON(jsonrpcNotification{JSONRPC: "2.0", Method: "chat.done", Params: map[string]interface{}{
 		"conversationId": convID,
+		"fullText":       fullText,
 		"usage":          usage,
 	}})
 }
@@ -99,11 +100,59 @@ func init() {
 		"chat.conversation_config_set":  handleConversationConfigSet,
 		"config.get":                    handleChatConfigGet,
 		"config.set":                    handleChatConfigSave,
+		"client_context.register":       handleClientContextRegister,
+		"client_context.unregister":     handleClientContextUnregister,
+		"client_context.list":           handleClientContextList,
 	})
+}
+
+func handleClientContextRegister(c *WSConn, raw json.RawMessage) {
+	var p struct {
+		baseReq
+		ai.ClientContext
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		c.ReplyErr("client_context.register", p.ReqID, err)
+		return
+	}
+	sinkID, err := c.BindClientContext(&p.ClientContext)
+	if err != nil {
+		c.ReplyErr("client_context.register", p.ReqID, err)
+		return
+	}
+	c.Reply("client_context.register", p.ReqID, map[string]string{
+		"ok":     "registered",
+		"id":     p.ClientContext.ID,
+		"sinkId": sinkID,
+	})
+}
+
+func handleClientContextUnregister(c *WSConn, raw json.RawMessage) {
+	var p struct {
+		baseReq
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(raw, &p)
+	if p.ID == "" {
+		c.ReplyErr("client_context.unregister", p.ReqID, errRequired("id"))
+		return
+	}
+	c.UnbindClientContext(p.ID)
+	c.Reply("client_context.unregister", p.ReqID, map[string]string{
+		"ok": "unregistered",
+		"id": p.ID,
+	})
+}
+
+func handleClientContextList(c *WSConn, raw json.RawMessage) {
+	var p struct{ baseReq }
+	_ = json.Unmarshal(raw, &p)
+	c.Reply("client_context.list", p.ReqID, ai.ListClientContexts())
 }
 
 func handleChatSend(c *WSConn, raw json.RawMessage) {
 	var p struct {
+		baseReq
 		ConversationID string `json:"conversationId"`
 		MessageContent string `json:"messageContent"`
 		ClientID       string `json:"clientId"`
@@ -112,17 +161,32 @@ func handleChatSend(c *WSConn, raw json.RawMessage) {
 	}
 	json.Unmarshal(raw, &p)
 
-	// Use connID as clientID — each WS connection has its own ClientContext and sink
+	// Default web sessions to user-scoped sink ("user:<username>") so reconnects
+	// and tab refreshes continue receiving live stream events.
 	clientID := p.ClientID
 	if clientID == "" {
-		clientID = c.ConnID
+		if defID := c.DefaultClientID(); defID != "" {
+			clientID = defID
+		} else if c.Username != "" {
+			clientID = "user:" + c.Username
+		} else {
+			clientID = c.ConnID
+		}
 	}
 
 	result := chatSvc.SendMessage(p.ConversationID, p.MessageContent, clientID, p.ProviderID, p.Model)
+	if p.ReqID != "" {
+		c.Reply("chat.send", p.ReqID, result)
+		return
+	}
 	if !result.Accepted {
+		reason := result.Reason
+		if reason == "" {
+			reason = "消息入队失败，请重试"
+		}
 		c.Notify("chat.error", map[string]interface{}{
-			"message":        "消息入队失败，请重试",
-			"conversationId": p.ConversationID,
+			"message":        reason,
+			"conversationId": result.ConversationID,
 		})
 	}
 }

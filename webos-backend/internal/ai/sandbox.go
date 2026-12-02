@@ -173,13 +173,24 @@ func (s *Sandbox) CopyFileIn(ctx context.Context, content []byte, containerPath 
 		return err
 	}
 
-	// Ensure parent directory exists
+	// Ensure parent directory exists before copying
 	dir := filepath.Dir(containerPath)
-	mkdirExec, _ := s.cli.ContainerExecCreate(ctx, containerID, container.ExecOptions{
-		Cmd: []string{"mkdir", "-p", dir},
+	mkdirExec, err := s.cli.ContainerExecCreate(ctx, containerID, container.ExecOptions{
+		Cmd:          []string{"mkdir", "-p", dir},
+		AttachStdout: true,
+		AttachStderr: true,
 	})
-	if mkdirExec.ID != "" {
-		s.cli.ContainerExecStart(ctx, mkdirExec.ID, container.ExecStartOptions{})
+	if err != nil {
+		return fmt.Errorf("创建目录命令失败: %w", err)
+	}
+	if attachResp, err := s.cli.ContainerExecAttach(ctx, mkdirExec.ID, container.ExecAttachOptions{}); err != nil {
+		return fmt.Errorf("执行 mkdir 失败: %w", err)
+	} else {
+		_, _ = io.Copy(io.Discard, attachResp.Reader)
+		attachResp.Close()
+	}
+	if inspect, err := s.cli.ContainerExecInspect(ctx, mkdirExec.ID); err == nil && inspect.ExitCode != 0 {
+		return fmt.Errorf("创建容器目录 %s 失败 (exit=%d)", dir, inspect.ExitCode)
 	}
 
 	return s.copyToContainer(ctx, containerID, containerPath, content)

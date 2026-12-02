@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"strings"
 
 	"webos-backend/internal/database"
 
@@ -61,12 +60,11 @@ func doBroadcastNotify(level, title, message, source, target string) {
 
 // ExternalNotifyHandler handles POST /api/notify — external API with token auth.
 func ExternalNotifyHandler(c *gin.Context) {
-	auth := c.GetHeader("Authorization")
-	if !strings.HasPrefix(auth, "Bearer ") {
+	token, ok := extractBearerToken(c.GetHeader("Authorization"))
+	if !ok {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "missing or invalid Authorization header"})
 		return
 	}
-	token := strings.TrimPrefix(auth, "Bearer ")
 	if !database.ValidateAPIToken(token) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired token"})
 		return

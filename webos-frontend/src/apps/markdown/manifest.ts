@@ -1,5 +1,5 @@
 import i18n from '@/i18n'
-import { fsApi } from '@/lib/storageApi'
+import { fsService } from '@/lib/services'
 import type { AppConfig } from '@/types'
 
 export const manifest: AppConfig = {
@@ -24,11 +24,11 @@ export const manifest: AppConfig = {
   openFile: async (file, ctx) => {
     const nodeId = file.nodeId || 'local_1'
     try {
-      const data = await fsApi.read(nodeId, file.path)
+      const content = await fsService.readText(nodeId, file.path)
       ctx.createWindow({
         type: 'markdown',
         title: file.name,
-        appData: { content: data.content, filePath: file.path, nodeId, file },
+        appData: { content, filePath: file.path, nodeId, file },
       })
       return { ok: true }
     } catch {

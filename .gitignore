@@ -5,6 +5,7 @@ catalog.json
 webos-backend/release
 webos-backend/dist
 webos-backend/webos-backend
+webos-backend/b.sh
 .DS_Store
 .claude/
 *.zip

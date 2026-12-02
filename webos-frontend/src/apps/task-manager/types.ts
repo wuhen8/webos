@@ -56,15 +56,31 @@ export interface ServiceInfo {
   enabled: string
 }
 
-export interface WasmProcInfo {
+export interface DaemonProcInfo {
   appId: string
   name: string
-  state: "running" | "stopped" | "failed" | "starting"
+  state: "running" | "starting" | "restarting" | "stopping" | "stopped" | "failed"
+  activeState?: string
+  subState?: string
+  pid?: number
+  memory?: number
+  uptimeSec?: number
+  startedAt?: number
+  stoppedAt?: number
+  nextRestartAt?: number
+  restartCount?: number
+  restartPolicy?: string
+  restartSec?: number
+  lastExitCode?: number
   error?: string
-  memory?: number      // WASM memory size in bytes
-  eventCount?: number  // Number of processed events
-  lastUpdated?: number // Last update timestamp
-  autostart?: boolean  // Whether autostart is enabled
+  autostart?: boolean
+  execPath?: string
+}
+
+export interface DaemonLogLine {
+  timestamp: number
+  stream: "stdout" | "stderr" | "system" | string
+  message: string
 }
 
 export interface UnifiedTask {
@@ -87,9 +103,9 @@ export interface UnifiedTask {
   logs?: string[]
 }
 
-export type SortField = "pid" | "cpu" | "mem" | "rss" | "user" | "command" | "serviceName" | "activeState" | "subState" | "enabled" | "appId" | "name" | "state" | "memory" | "eventCount"
+export type SortField = "pid" | "cpu" | "mem" | "rss" | "user" | "command" | "serviceName" | "activeState" | "subState" | "enabled" | "appId" | "name" | "state" | "memory" | "uptimeSec" | "restartCount"
 export type SortDir = "asc" | "desc"
-export type TabType = "overview" | "processes" | "tasks" | "services" | "wasm"
+export type TabType = "overview" | "processes" | "tasks" | "services" | "daemons"
 
 export function formatBytes(bytes: number): string {
   if (bytes === 0) return "0 B"

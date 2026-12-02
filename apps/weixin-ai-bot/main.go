@@ -75,6 +75,18 @@ func setCurrentConversationID(userID, convID string) {
 	kvSet(weixinConversationKVKey(userID), convID)
 }
 
+func clearCurrentConversationID(userID string) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return
+	}
+	if prev := strings.TrimSpace(userConversations[userID]); prev != "" {
+		delete(conversationUsers, prev)
+	}
+	delete(userConversations, userID)
+	kvSet(weixinConversationKVKey(userID), "")
+}
+
 func bindActiveUser(userID, contextToken string) string {
 	activeUserID = strings.TrimSpace(userID)
 	convID := getCurrentConversationID(activeUserID)
@@ -85,18 +97,14 @@ func bindActiveUser(userID, contextToken string) string {
 	return convID
 }
 
-func ensureConversationID(userID, contextToken, userText string) string {
+func ensureConversationID(userID, contextToken string) string {
 	convID := bindActiveUser(userID, contextToken)
 	if convID != "" {
 		return convID
 	}
-	placeholder := strings.TrimSpace(userText)
-	if placeholder == "" {
-		placeholder = "[微信会话初始化]"
-	}
 	resp := request("chat.send", map[string]interface{}{
 		"conversationId": "",
-		"messageContent": placeholder,
+		"messageContent": "[微信会话初始化]",
 		"clientId":       "weixin-ai-bot",
 	})
 	var result struct {
@@ -121,6 +129,33 @@ func ensureConversationID(userID, contextToken, userText string) string {
 		return convID
 	}
 	return bindActiveUser(userID, contextToken)
+}
+
+func sendChatToAI(userID, contextToken, convID, messageContent string) {
+	if convID == "" {
+		convID = ensureConversationID(userID, contextToken)
+	}
+	if convID == "" {
+		return
+	}
+	resp := request("chat.send", map[string]interface{}{
+		"conversationId": convID,
+		"messageContent": messageContent,
+		"clientId":       "weixin-ai-bot",
+	})
+	var result struct {
+		Accepted       bool   `json:"accepted"`
+		Reason         string `json:"reason"`
+		ConversationID string `json:"conversationId"`
+	}
+	if json.Unmarshal([]byte(resp), &result) == nil {
+		if !result.Accepted && strings.TrimSpace(result.Reason) != "" {
+			logMsg(fmt.Sprintf("ERROR: 微信发送消息失败 user=%s reason=%s", userID, result.Reason))
+		}
+		if newConvID := strings.TrimSpace(result.ConversationID); newConvID != "" && newConvID != convID {
+			setCurrentConversationID(userID, newConvID)
+		}
+	}
 }
 
 func main() {}
@@ -375,6 +410,9 @@ func onChatError(data json.RawMessage) {
 	if errMsg == "" {
 		errMsg = "未知错误"
 	}
+	if strings.Contains(errMsg, "对话不存在") {
+		clearCurrentConversationID(uid)
+	}
 	ctx := contextTokenForUser(uid)
 	sendWeixinTextAsync(uid, ctx, "AI 错误: "+errMsg, func(ok bool, resp string) {
 		if !ok {
@@ -397,7 +435,7 @@ func onCommandResult(data json.RawMessage) {
 	}
 	json.Unmarshal(data, &d)
 	uid := lookupConversationUserID(d.ConversationID)
-	if uid == "" && d.SwitchConversation && d.RoutePolicy == "directed" && d.OwnerClientID == currentAppID {
+	if uid == "" && d.RoutePolicy == "directed" && d.OwnerClientID == currentAppID {
 		uid = strings.TrimSpace(activeUserID)
 	}
 	if uid == "" && strings.TrimSpace(d.TargetConversationID) != "" {
@@ -569,17 +607,7 @@ func handleInboundMessage(msg WeixinMessage) {
 	}
 	logMsg(fmt.Sprintf("[weixin:%s] %s", uid, truncate(userText, 120)))
 	beginReplyStream(uid, ctxToken)
-	if convID == "" {
-		convID = ensureConversationID(uid, ctxToken, userText)
-	}
-	if convID == "" {
-		return
-	}
-	request("chat.send", map[string]interface{}{
-		"conversationId": convID,
-		"messageContent": userText,
-		"clientId":       "weixin-ai-bot",
-	})
+	sendChatToAI(uid, ctxToken, convID, userText)
 }
 
 func onDownloadComplete(pd *PendingDownload, savedPath, errMsg string) {
@@ -589,17 +617,7 @@ func onDownloadComplete(pd *PendingDownload, savedPath, errMsg string) {
 	sendToConversation := func(message string) {
 		beginReplyStream(pd.UserID, pd.ContextToken)
 		convID := strings.TrimSpace(pd.ConvID)
-		if convID == "" {
-			convID = ensureConversationID(pd.UserID, pd.ContextToken, message)
-		}
-		if convID == "" {
-			return
-		}
-		request("chat.send", map[string]interface{}{
-			"conversationId": convID,
-			"messageContent": message,
-			"clientId":       "weixin-ai-bot",
-		})
+		sendChatToAI(pd.UserID, pd.ContextToken, convID, message)
 	}
 	handleDownloadedPath := func(finalPath string) {
 		relativePath := finalPath
@@ -871,10 +889,11 @@ func pollWeixinLoginStatus() {
 
 func truncate(s string, n int) string {
 	s = strings.TrimSpace(s)
-	if len(s) <= n {
+	runes := []rune(s)
+	if len(runes) <= n {
 		return s
 	}
-	return s[:n] + "..."
+	return string(runes[:n]) + "..."
 }
 
 func findHeaderValue(data map[string]interface{}, key string) string {

@@ -113,12 +113,26 @@ export interface ListPagedResult {
 // 窗口类型（使用 string 以支持动态注册新应用）
 export type WindowType = string
 
+// 大文件只读分页状态
+export interface EditorRangeState {
+  offset: number
+  limit: number
+  nextOffset: number
+  totalSize: number
+  eof: boolean
+  historyOffsets: number[]
+  loading?: boolean
+}
+
 // 编辑器标签页
 export interface EditorTab {
   file: FileInfo
   content: string
   isModified: boolean
   isNew?: boolean  // 是否为新建文件（未保存到磁盘）
+  readOnly?: boolean
+  charset?: string
+  rangeState?: EditorRangeState
 }
 
 // 路径级视图状态缓存

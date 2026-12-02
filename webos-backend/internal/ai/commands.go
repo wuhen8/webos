@@ -1,7 +1,6 @@
 package ai
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -269,19 +268,13 @@ func ActionSwitchModel(convID, ref string) (providerName, modelName, switchRef s
 
 // loadMultiConfig reads the raw multi-provider config from preferences.
 func loadMultiConfig() (*AIMultiConfig, error) {
-	db := database.DB()
-	var val string
-	err := db.QueryRow("SELECT value FROM preferences WHERE key = 'ai_config'").Scan(&val)
-	if err != nil {
-		return nil, fmt.Errorf("请先配置 AI")
-	}
-	var raw string
-	if json.Unmarshal([]byte(val), &raw) != nil {
-		raw = val
-	}
 	var multi AIMultiConfig
-	if err := json.Unmarshal([]byte(raw), &multi); err != nil {
+	found, err := database.LoadPreferenceJSON("ai_config", &multi)
+	if err != nil {
 		return nil, fmt.Errorf("配置格式错误: %v", err)
+	}
+	if !found {
+		return nil, fmt.Errorf("请先配置 AI")
 	}
 	return &multi, nil
 }

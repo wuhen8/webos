@@ -53,6 +53,7 @@ export function ConfigPanel({ onClose }: { onClose: (saved?: boolean) => void })
   const [activeTab, setActiveTab] = useState(0)
   const [saving, setSaving] = useState(false)
   const [loaded, setLoaded] = useState(false)
+  const [errorMsg, setErrorMsg] = useState('')
 
   useEffect(() => {
     request('config.get', { key: 'ai_config' }).then((data: any) => {
@@ -104,13 +105,49 @@ export function ConfigPanel({ onClose }: { onClose: (saved?: boolean) => void })
     updateProvider({ models: provider.models.filter((_, i) => i !== mIdx) })
   }
 
+  const parseOptionalInt = (v: string): number | undefined => {
+    const trimmed = v.trim()
+    if (!trimmed) return undefined
+    const n = parseInt(trimmed, 10)
+    return Number.isFinite(n) && n > 0 ? n : undefined
+  }
+
   const handleSave = async () => {
+    setErrorMsg('')
+    for (let i = 0; i < cfg.providers.length; i++) {
+      const p = cfg.providers[i]
+      if (!p.baseUrl.trim()) {
+        setActiveTab(i)
+        setErrorMsg(t('apps.aiChat.configPanel.validationMissingUrl'))
+        return
+      }
+      if (!p.apiKey.trim()) {
+        setActiveTab(i)
+        setErrorMsg(t('apps.aiChat.configPanel.validationMissingKey'))
+        return
+      }
+      if (p.models.filter(m => m.trim() !== '').length === 0) {
+        setActiveTab(i)
+        setErrorMsg(t('apps.aiChat.configPanel.validationMissingModel'))
+        return
+      }
+    }
+
     setSaving(true)
     try {
       const cleaned: AIMultiConfig = {
         providers: cfg.providers.map(p => ({
           ...p,
-          models: p.models.filter(m => m.trim() !== '')
+          name: p.name.trim(),
+          baseUrl: p.baseUrl.trim(),
+          apiKey: p.apiKey.trim(),
+          proxy: p.proxy?.trim() || undefined,
+          models: p.models.map(m => m.trim()).filter(Boolean),
+          maxTokens: p.maxTokens || 4096,
+          maxInputTokens: p.maxInputTokens || 128000,
+          maxToolRounds: p.maxToolRounds || 25,
+          rpm: p.rpm || 10,
+          recentMessages: p.recentMessages || 5,
         }))
       }
       await request('config.set', {
@@ -118,7 +155,9 @@ export function ConfigPanel({ onClose }: { onClose: (saved?: boolean) => void })
         value: JSON.stringify(cleaned)
       })
       onClose(true)
-    } catch { /* ignore */ } finally {
+    } catch {
+      setErrorMsg(t('apps.aiChat.configPanel.saveFailed'))
+    } finally {
       setSaving(false)
     }
   }
@@ -218,16 +257,17 @@ export function ConfigPanel({ onClose }: { onClose: (saved?: boolean) => void })
               <hr className="border-slate-200" />
               <div className="text-xs font-medium text-slate-600 mb-2">{t('apps.aiChat.configPanel.providerConfig')}</div>
               <Field label={t('apps.aiChat.configPanel.proxyOptional')} value={provider.proxy || ''} onChange={v => updateProvider({ proxy: v })} placeholder="http://127.0.0.1:7890 or socks5://127.0.0.1:1080" />
-              <Field label={t('apps.aiChat.configPanel.maxOutputTokens')} value={String(provider.maxTokens || 4096)} onChange={v => updateProvider({ maxTokens: parseInt(v) || 4096 })} placeholder="4096" />
-              <Field label={t('apps.aiChat.configPanel.maxInputTokens')} value={String(provider.maxInputTokens || 128000)} onChange={v => updateProvider({ maxInputTokens: parseInt(v) || 128000 })} placeholder="128000" />
-              <Field label={t('apps.aiChat.configPanel.maxToolRounds')} value={String(provider.maxToolRounds || 25)} onChange={v => updateProvider({ maxToolRounds: parseInt(v) || 25 })} placeholder="25" />
-              <Field label={t('apps.aiChat.configPanel.rpm')} value={String(provider.rpm || 10)} onChange={v => updateProvider({ rpm: parseInt(v) || 10 })} placeholder="10" />
-              <Field label={t('apps.aiChat.configPanel.recentMessages')} value={String(provider.recentMessages || 5)} onChange={v => updateProvider({ recentMessages: parseInt(v) || 5 })} placeholder="5" />
+              <Field label={t('apps.aiChat.configPanel.maxOutputTokens')} value={provider.maxTokens !== undefined ? String(provider.maxTokens) : ''} onChange={v => updateProvider({ maxTokens: parseOptionalInt(v) })} placeholder="4096" type="number" />
+              <Field label={t('apps.aiChat.configPanel.maxInputTokens')} value={provider.maxInputTokens !== undefined ? String(provider.maxInputTokens) : ''} onChange={v => updateProvider({ maxInputTokens: parseOptionalInt(v) })} placeholder="128000" type="number" />
+              <Field label={t('apps.aiChat.configPanel.maxToolRounds')} value={provider.maxToolRounds !== undefined ? String(provider.maxToolRounds) : ''} onChange={v => updateProvider({ maxToolRounds: parseOptionalInt(v) })} placeholder="25" type="number" />
+              <Field label={t('apps.aiChat.configPanel.rpm')} value={provider.rpm !== undefined ? String(provider.rpm) : ''} onChange={v => updateProvider({ rpm: parseOptionalInt(v) })} placeholder="10" type="number" />
+              <Field label={t('apps.aiChat.configPanel.recentMessages')} value={provider.recentMessages !== undefined ? String(provider.recentMessages) : ''} onChange={v => updateProvider({ recentMessages: parseOptionalInt(v) })} placeholder="5" type="number" />
             </>
           )}
         </div>
       </div>
-      <div className="px-4 py-3 border-t">
+      <div className="px-4 py-3 border-t space-y-2">
+        {errorMsg && <div className="text-xs text-red-500">{errorMsg}</div>}
         <button
           onClick={handleSave}
           disabled={saving}

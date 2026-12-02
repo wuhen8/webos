@@ -21,7 +21,6 @@ import (
 	"webos-backend/internal/response"
 	"webos-backend/internal/service"
 	"webos-backend/internal/storage"
-	"webos-backend/internal/wasm"
 
 	"github.com/gin-gonic/gin"
 )
@@ -82,17 +81,9 @@ func main() {
 	// Reconcile static apps (sync disk → DB)
 	service.ReconcileWebApps()
 
-	// Initialize wasm runtime and start background wasm apps (async)
-	wasmRT := wasm.GetRuntime()
-	handler.InitWasmBridge()
-	wasmRT.IsAutostart = func(appID string) bool {
-		app, err := service.GetAppStatus(appID)
-		if err != nil {
-			return false
-		}
-		return app.Autostart
-	}
-	go wasmRT.StartBackgroundApps()
+	// Start autostart external binary services (async)
+	procMgr := service.GetProcManager()
+	go procMgr.StartAutostartApps()
 
 	// Wire up CleanStaleUploads for scheduled jobs
 	service.CleanStaleUploadsFn = handler.CleanStaleUploads
@@ -114,7 +105,8 @@ func main() {
 			if err == nil && (parsed.Hostname() == requestHostname(c.Request) || parsed.Hostname() == "localhost") {
 				c.Writer.Header().Set("Access-Control-Allow-Origin", origin)
 				c.Writer.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-				c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+				c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Range")
+				c.Writer.Header().Set("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges")
 			}
 		}
 
@@ -138,21 +130,25 @@ func main() {
 		authApi.Use(handler.JWTAuthMiddleware())
 		authApi.PUT("/password", handler.UpdatePasswordHandler)
 
-		// File upload/download (binary streams, remain HTTP)
-		authApi.POST("/fs/:node_id/upload", handler.FsUploadHandler)
-		authApi.POST("/fs/:node_id/upload/init", handler.FsUploadInitHandler)
-		authApi.POST("/fs/:node_id/upload/chunk", handler.FsUploadChunkHandler)
-		authApi.POST("/fs/:node_id/upload/complete", handler.FsUploadCompleteHandler)
-		authApi.DELETE("/fs/:node_id/upload/:upload_id", handler.FsUploadAbortHandler)
-		authApi.GET("/fs/:node_id/upload/:upload_id/parts", handler.FsUploadPartsHandler)
-		authApi.POST("/fs/:node_id/upload/:upload_id/presign", handler.FsUploadPresignHandler)
-		authApi.GET("/fs/:node_id/presign", handler.FsPresignHandler)
-		authApi.GET("/fs/:node_id/download/sign", handler.FsDownloadSignHandler)
+		// Static app upload & external binary HTTP proxy
+		authApi.POST("/webapps/upload", handler.WebAppUploadHandler)
+		authApi.Any("/apps/:appId/proxy/*filepath", handler.AppProxyHandler)
+
+		// File upload/download (binary streams, accept JWT or API token)
+		fsApi := api.Group("")
+		fsApi.Use(handler.TokenOrJWTAuthMiddleware())
+		fsApi.POST("/fs/:node_id/upload", handler.FsUploadHandler)
+		fsApi.PUT("/fs/:node_id/raw", handler.FsWriteRawHandler)
+		fsApi.POST("/fs/:node_id/upload/init", handler.FsUploadInitHandler)
+		fsApi.POST("/fs/:node_id/upload/chunk", handler.FsUploadChunkHandler)
+		fsApi.POST("/fs/:node_id/upload/complete", handler.FsUploadCompleteHandler)
+		fsApi.DELETE("/fs/:node_id/upload/:upload_id", handler.FsUploadAbortHandler)
+		fsApi.GET("/fs/:node_id/upload/:upload_id/parts", handler.FsUploadPartsHandler)
+		fsApi.POST("/fs/:node_id/upload/:upload_id/presign", handler.FsUploadPresignHandler)
+		fsApi.GET("/fs/:node_id/presign", handler.FsPresignHandler)
+		fsApi.GET("/fs/:node_id/download/sign", handler.FsDownloadSignHandler)
 		api.GET("/fs/:node_id/download", handler.FsDownloadHandler)
 		api.GET("/share/:token", handler.ShareDownloadHandler)
-
-		// Static app upload
-		authApi.POST("/webapps/upload", handler.WebAppUploadHandler)
 
 		// Web proxy — strips X-Frame-Options / CSP so external sites can be iframed
 		// Auth is handled inside the handler via query-param token (iframe can't set headers)
@@ -237,8 +233,8 @@ func main() {
 	scheduler.Stop()
 	log.Println("Scheduler stopped")
 
-	wasmRT.Close()
-	log.Println("Wasm runtime stopped")
+	procMgr.Close()
+	log.Println("Process manager stopped")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

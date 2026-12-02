@@ -3,7 +3,6 @@ package service
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -11,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"webos-backend/internal/database"
@@ -145,13 +145,16 @@ type CommandExecutor struct {
 	NotifySink NotifySink
 }
 
-var globalCommandExecutor *CommandExecutor
+var (
+	globalCommandExecutor     *CommandExecutor
+	globalCommandExecutorOnce sync.Once
+)
 
 // GetCommandExecutor returns the singleton CommandExecutor.
 func GetCommandExecutor() *CommandExecutor {
-	if globalCommandExecutor == nil {
+	globalCommandExecutorOnce.Do(func() {
 		globalCommandExecutor = &CommandExecutor{}
-	}
+	})
 	return globalCommandExecutor
 }
 
@@ -343,8 +346,8 @@ func (ce *CommandExecutor) cmdTasks() CommandResult {
 			category = "-"
 		}
 		message := t.Message
-		if len(message) > 40 {
-			message = message[:40] + "..."
+		if runes := []rune(message); len(runes) > 40 {
+			message = string(runes[:40]) + "..."
 		}
 		dur := ""
 		if t.Status == TaskRunning {
@@ -914,18 +917,13 @@ type commandAIMultiConfig struct {
 }
 
 func defaultConversationSelection() (string, string, error) {
-	db := database.DB()
-	var val string
-	if err := db.QueryRow("SELECT value FROM preferences WHERE key = 'ai_config'").Scan(&val); err != nil {
-		return "", "", fmt.Errorf("请先配置 AI")
-	}
-	var raw string
-	if json.Unmarshal([]byte(val), &raw) != nil {
-		raw = val
-	}
 	var cfg commandAIMultiConfig
-	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+	found, err := database.LoadPreferenceJSON("ai_config", &cfg)
+	if err != nil {
 		return "", "", fmt.Errorf("AI 配置格式错误: %v", err)
+	}
+	if !found {
+		return "", "", fmt.Errorf("请先配置 AI")
 	}
 	if len(cfg.Providers) == 0 {
 		return "", "", fmt.Errorf("AI 配置不完整，没有供应商")

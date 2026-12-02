@@ -1,6 +1,6 @@
 import i18n from '@/i18n'
 import type { AppConfig } from '@/types'
-import { fsApi } from '@/lib/storageApi'
+import { fsService } from '@/lib/services'
 
 export const manifest: AppConfig = {
   id: 'video',
@@ -36,7 +36,7 @@ export const manifest: AppConfig = {
 
     if (isVlist || isM3u) {
       try {
-        const { content } = await fsApi.read(nodeId, file.path)
+        const content = await fsService.readText(nodeId, file.path)
         let items: { label: string; url: string }[]
         let title: string
 

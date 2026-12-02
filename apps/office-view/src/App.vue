@@ -35,22 +35,10 @@ function getFileExt(filePath) {
   return filePath.split('.').pop().toLowerCase()
 }
 
-function base64ToArrayBuffer(base64) {
-  const binary = atob(base64)
-  const len = binary.length
-  const bytes = new Uint8Array(len)
-  for (let i = 0; i < len; i++) {
-    bytes[i] = binary.charCodeAt(i)
-  }
-  return bytes.buffer
-}
-
 async function readFileAsArrayBuffer(filePath) {
-  const result = await sdk.request('system.exec', { command: `base64 -w 0 "${filePath}"` })
-  if (result.exitCode !== 0) {
-    throw new Error(result.stderr || '文件读取失败')
-  }
-  return base64ToArrayBuffer(result.stdout.trim())
+  const nodeId = file?.nodeId || 'local_1'
+  const res = await sdk.fs.read(nodeId, filePath)
+  return res.data.buffer.slice(res.data.byteOffset, res.data.byteOffset + res.data.byteLength)
 }
 
 async function openFile(filePath) {

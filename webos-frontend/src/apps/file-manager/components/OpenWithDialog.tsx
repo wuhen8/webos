@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
+import { resolveI18nText } from '@/i18n/resolve'
 import { getAppsForExtension, getDefaultAppForExtension } from '@/config/fileAssociationRegistry'
 import { appRegistry, getDynamicApps } from '@/config/appRegistry'
 import { useSettingsStore } from '@/stores/settingsStore'
@@ -52,7 +53,8 @@ export default function OpenWithDialogContent({ windowId }: { windowId: string }
           const config = allApps[appId]
           if (!config) return null
 
-          const assoc = config.fileAssociations?.[0]
+          const assoc = config.fileAssociations?.find(a => a.extensions.some(e => e.toLowerCase() === ext.toLowerCase()))
+            || config.fileAssociations?.[0]
           const IconComponent = assoc?.icon ? (Icons as any)[assoc.icon] : (Icons as any)[config.icon || 'FileCode']
           const isDefault = appId === currentDefault
 
@@ -68,7 +70,7 @@ export default function OpenWithDialogContent({ windowId }: { windowId: string }
             >
               {IconComponent && <IconComponent className="h-8 w-8 text-purple-600 flex-shrink-0" />}
               <div className="flex-1 min-w-0">
-                <div className="font-medium text-sm">{assoc?.label || config.name}</div>
+                <div className="font-medium text-sm">{resolveI18nText(assoc?.label || config.name)}</div>
                 {isDefault && <div className="text-xs text-slate-500">{t('apps.fileManager.openWith.currentDefault')}</div>}
               </div>
             </div>
